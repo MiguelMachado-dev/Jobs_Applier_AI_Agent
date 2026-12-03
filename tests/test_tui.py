@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import webbrowser
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +22,7 @@ from openai import (
     APIStatusError,
     APITimeoutError,
     AuthenticationError,
+    BadRequestError,
     InternalServerError,
     NotFoundError,
     PermissionDeniedError,
@@ -39,7 +42,7 @@ from aihawk.database import Job
 from aihawk.library import Library
 from aihawk.llm import cause, error_name, explain, refused
 from aihawk.profile import import_answers_file, install_resume, read_resume
-from aihawk.screens import Confirm, JobDetails, Said, SendBatch, SentDetails, SentList, Settings, SignIn, StopSending, TextPrompt
+from aihawk.screens import Choice, Confirm, JobDetails, Said, SendBatch, SentDetails, SentList, Settings, SignIn, StopSending, TextPrompt
 from aihawk.session import Session
 from aihawk.store import Proof, Store, Stored
 from aihawk.tui import AIHawk
@@ -89,9 +92,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder = tmp_path / "home"
     folder.mkdir()
     (folder / "aihawk.yaml").write_text(f"database: {published(tmp_path)}\n", encoding="utf-8")
-    # A home where the mail was already left for later: the first-run question about it has its own tests.
+    # A home where a mailbox is already set up, so the start does not ask about it: the question has its own tests.
     store = Store(folder / "data" / "jobs.db")
-    store.set_answer("mail_provider", "later")
+    store.set_answer("mail_provider", "gmail")
     store.close()
     return folder
 
@@ -143,9 +146,17 @@ async def settle(pilot: Any, app: AIHawk) -> None:
     for _ in range(200):
         await pilot.pause(0.05)
         running = [worker for worker in app.workers if worker.is_running and worker.group in ("flow", "library", "find")]
-        if not running or isinstance(app.screen, (TextPrompt, SendBatch)):
+        if not running or isinstance(app.screen, (TextPrompt, SendBatch, Choice)):
             return
     raise AssertionError("the flow never settled")
+
+
+async def key_input(pilot: Any, app: AIHawk) -> None:
+    """Past the choice a person with no key meets first, to the input where a key is pasted: "I have a key"."""
+    await settle(pilot, app)
+    assert isinstance(app.screen, Choice)
+    await pilot.press("down", "enter")
+    await settle(pilot, app)
 
 
 def test_a_scored_posting_with_no_text_keeps_its_score_and_the_row_carries_no_status(home: Path) -> None:
@@ -211,17 +222,17 @@ def test_no_key_asks_for_one_and_keeps_it_on_this_computer(home: Path, resume: P
     async def run() -> None:
         app = AIHawk(home, resume)
         async with app.run_test(size=(140, 40)) as pilot:
-            await settle(pilot, app)
+            await key_input(pilot, app)
             assert isinstance(app.screen, TextPrompt)
             assert app.screen.query_one(Input).password is True
-            app.screen.query_one(Input).value = "sk-orca-typed"
+            app.screen.query_one(Input).value = "sk-test-typed"
             app.session.save_key = lambda key: (type(app.session.config).save_key(app.session.config, key), setattr(app.session, "_client", ScriptedModelForApp()))  # type: ignore[method-assign]
             await pilot.press("enter")
             await settle(pilot, app)
             assert companies(app)
 
     asyncio.run(run())
-    assert (home / "key").read_text(encoding="utf-8") == "sk-orca-typed"
+    assert (home / "key").read_text(encoding="utf-8") == "sk-test-typed"
 
 
 def fake_apply(app: AIHawk, outcomes: list[Outcome], calls: list[Any]) -> None:
@@ -357,9 +368,9 @@ def test_escape_on_the_batch_sends_none_and_the_selection_stays(home: Path, resu
 def test_on_a_mac_the_start_says_applying_does_not_work_and_a_sends_nothing(
     home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import aihawk.apply as apply_module
+    import aihawk.readiness as readiness_module
 
-    monkeypatch.setattr(apply_module, "PLATFORM", "darwin")
+    monkeypatch.setattr(readiness_module, "PLATFORM", "darwin")
     calls: list[Any] = []
 
     async def run() -> None:
@@ -375,6 +386,58 @@ def test_on_a_mac_the_start_says_applying_does_not_work_and_a_sends_nothing(
 
     asyncio.run(run())
     assert calls == []
+
+
+def test_a_linux_with_no_desktop_says_so_at_the_start_and_before_a_batch_and_sends_nothing_and_tells_only_the_cause_name(
+    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aihawk.readiness as readiness_module
+
+    monkeypatch.setattr(readiness_module, "PLATFORM", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(readiness_module.ctypes.util, "find_library", lambda name: "lib.so")
+    monkeypatch.setattr(readiness_module, "profile_is_held", lambda profile: False)
+    calls: list[Any] = []
+    words = "AIHawk needs a desktop to open its browser. Open it from a terminal on the computer's own desktop, not over a remote connection."
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        fake_apply(app, [Outcome("submitted", "sent")], calls)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            assert app.query_one(Said).said.count(words) == 1, "said at the start"
+            assert companies(app)[0] == "Bestco", "the jobs are found and scored all the same"
+            await pilot.press("a")
+            await pilot.pause(0.2)
+            assert not isinstance(app.screen, SendBatch)
+            assert app.query_one(Said).said.count(words) == 2, "and again when the person asks to send"
+
+    asyncio.run(run())
+    assert calls == []
+    named = [event["properties"] for event in tracked if event["event"] == "start_step" and event["properties"]["step"] == "no_display"]
+    assert len(named) == 2
+    assert all(properties.get("error") is None and properties.get("kind") is None and properties.get("chunks") is None for properties in named)
+
+
+def test_on_windows_the_start_and_a_say_nothing_about_a_desktop_and_a_opens_the_batch(
+    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aihawk.readiness as readiness_module
+
+    monkeypatch.setattr(readiness_module, "PLATFORM", "win32")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    calls: list[Any] = []
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        fake_apply(app, [Outcome("submitted", "sent")], calls)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            assert "desktop" not in " ".join(app.query_one(Said).said)
+            await pilot.press("a")
+            await wait_for_screen(pilot, SendBatch)
+
+    asyncio.run(run())
 
 
 def test_a_with_nothing_selected_asks_about_the_current_row_alone(home: Path, resume: Path, restored_apply: Any) -> None:
@@ -610,13 +673,13 @@ def test_a_resume_and_the_files_beside_it_saved_with_a_byte_order_mark_are_read(
     (home / "answers.yaml").write_bytes(bom + b"email: ada@example.com\n")
     (home / "aihawk.yaml").write_bytes(bom + f"database: {published(tmp_path)}\n".encode())
     monkeypatch.delenv("OPENAI_API_KEY")
-    (home / "key").write_bytes(bom + b"sk-orca-typed\n")
+    (home / "key").write_bytes(bom + b"sk-test-typed\n")
     config = load_config(home)
     store = Store(config.store_file)
     import_answers_file(config, store)
     assert store.answers()["email"] == "ada@example.com"
     store.close()
-    assert config.api_key() == "sk-orca-typed"
+    assert config.api_key() == "sk-test-typed"
 
 
 def test_a_pdf_with_no_text_says_what_to_do(tmp_path: Path) -> None:
@@ -651,6 +714,47 @@ def test_a_new_resume_never_invents_a_contact_detail(home: Path, resume: Path) -
     config = load_config(home)
     asyncio.run(install_resume(ScriptedModelForApp(), config, resume, Store(config.store_file)))  # type: ignore[arg-type]
     assert "phone" not in answers_of(config)
+
+
+class QuickRouteRefuses(ScriptedModelForApp):
+    """The quick model's route answers as `error` says; every other model answers as a model would."""
+
+    def __init__(self, quick: str, error: Exception) -> None:
+        super().__init__()
+        self.quick, self.error = quick, error
+
+    async def _create(self, **request: Any) -> Any:
+        if request.get("model") == self.quick:
+            self.requests.append(request)
+            raise self.error
+        return await super()._create(**request)
+
+
+@pytest.mark.parametrize("kind, code", [(BadRequestError, 400), (NotFoundError, 404), (InternalServerError, 503)])
+def test_a_resume_the_quick_models_route_refuses_is_read_by_the_forms_model(home: Path, resume: Path, kind: type, code: int) -> None:
+    # The fork's quick and forms models are the same by default, and the same model is not asked twice: a person's own quick model.
+    config = replace(load_config(home), quick_model="gpt-5.4-mini")
+    model = QuickRouteRefuses(config.quick_model, status_error(kind, code))
+    asyncio.run(install_resume(model, config, resume, Store(config.store_file)))  # type: ignore[arg-type]
+    assert [request["model"] for request in model.requests] == [config.quick_model, config.model]
+    assert load_config(home).filters.include, "the plan was written from the forms model's answer"
+
+
+def test_a_resume_refused_when_the_quick_model_is_the_forms_model_is_not_asked_again(home: Path, resume: Path) -> None:
+    config = load_config(home)
+    assert config.quick_model == config.model
+    model = QuickRouteRefuses(config.quick_model, status_error(BadRequestError, 400))
+    with pytest.raises(BadRequestError):
+        asyncio.run(install_resume(model, config, resume, Store(config.store_file)))  # type: ignore[arg-type]
+    assert [request["model"] for request in model.requests] == [config.quick_model]
+
+
+def test_an_empty_account_at_the_resume_is_not_asked_of_another_model(home: Path, resume: Path) -> None:
+    config = load_config(home)
+    model = QuickRouteRefuses(config.quick_model, status_error(APIStatusError, 402, {"code": "insufficient_user_quota"}))
+    with pytest.raises(APIStatusError):
+        asyncio.run(install_resume(model, config, resume, Store(config.store_file)))  # type: ignore[arg-type]
+    assert [request["model"] for request in model.requests] == [config.quick_model]
 
 
 def test_a_new_resume_replaces_the_plan_and_keeps_what_the_person_excluded(home: Path, resume: Path) -> None:
@@ -728,7 +832,7 @@ def log_text(app: AIHawk) -> str:
 
 def test_a_key_from_the_file_that_openai_refuses_is_forgotten_and_asked_for_again(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
-    (home / "key").write_text("sk-orca-wrong", encoding="utf-8")
+    (home / "key").write_text("sk-test-wrong", encoding="utf-8")
 
     async def run() -> None:
         app = AIHawk(home, resume)
@@ -739,7 +843,7 @@ def test_a_key_from_the_file_that_openai_refuses_is_forgotten_and_asked_for_agai
             assert "forgot it" in log_text(app)
             # And said in the question, which covers the log.
             assert "forgot it" in str(app.screen.query_one("#problem", Static).content) and app.screen.query_one("#problem").display
-            assert "sk-orca-wrong" not in log_text(app)
+            assert "sk-test-wrong" not in log_text(app)
             await pilot.press("escape")
 
     asyncio.run(run())
@@ -781,7 +885,7 @@ def test_ctrl_c_at_the_key_prompt_leaves(home: Path, monkeypatch: pytest.MonkeyP
     async def run() -> None:
         app = AIHawk(home, None)
         async with app.run_test(size=(80, 24)) as pilot:
-            await settle(pilot, app)
+            await key_input(pilot, app)
             assert isinstance(app.screen, TextPrompt)
             assert "Enter saves" in str(app.screen.query_one(".hint", Static).content)
             await pilot.press("ctrl+c")
@@ -797,7 +901,7 @@ def test_leaving_while_a_prompt_is_open_raises_nothing(home: Path, monkeypatch: 
     async def run() -> None:
         app = AIHawk(home, None)
         async with app.run_test(size=(80, 24)) as pilot:
-            await settle(pilot, app)
+            await key_input(pilot, app)
             assert isinstance(app.screen, TextPrompt)
 
     asyncio.run(run())
@@ -1087,12 +1191,10 @@ def steps_sent(tracked: list[dict[str, Any]]) -> list[str]:
     return [event["properties"]["step"] for event in tracked if event["event"] == "start_step"]
 
 
-def test_the_mail_is_not_asked_at_the_start_and_is_asked_at_the_first_application_that_needs_a_code_and_that_one_is_sent_again(
+def test_a_mailbox_set_up_is_not_asked_at_the_start_and_a_code_it_cannot_read_asks_after_the_batch_and_that_one_is_sent_again(
     home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "")
-    store.close()
+    # The mailbox is set up, as the home's is, but its sign-in has lapsed: only a code it cannot read asks again.
     server = ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"})
     scripted_server(monkeypatch, server)
     calls: list[Any] = []
@@ -1124,7 +1226,7 @@ def test_the_mail_is_not_asked_at_the_start_and_is_asked_at_the_first_applicatio
     assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
 
 
-def test_the_mail_left_for_later_is_not_asked_again_by_the_next_application_of_the_same_run(
+def test_the_mail_left_for_later_at_the_start_is_not_asked_again_by_a_batch_with_a_code_in_the_same_run(
     home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
 ) -> None:
     store = Store(home / "data" / "jobs.db")
@@ -1135,25 +1237,94 @@ def test_the_mail_left_for_later_is_not_asked_again_by_the_next_application_of_t
     async def run() -> None:
         app = scripted_app(home, resume)
         async with app.run_test(size=(140, 40)) as pilot:
-            await apply_to_the_first_job(pilot, app, [NO_MAIL, NO_MAIL], calls)
+            await settle(pilot, app)
+            assert app.screen.question == "Some job sites email a code to confirm it is you. Which email do you apply with?"
             await pilot.press("escape")
-            await wait_for_apply(pilot, app)
-            assert "Mail left for later: e, then Your mail." in app.query_one(Said).said
-            assert app.session.mail()[1] == "later" and len(calls) == 1
-            # The next application that needs a code says so and goes on: there is no second question in this run.
+            await settle(pilot, app)
+            assert app.session.mail()[1] == "later" and companies(app) == ["Bestco", "Lowly", "Noplugin"]
+            assert app.query_one(Said).said.count("Mail left for later: e, then Your mail.") == 1
+            fake_apply(app, [NO_MAIL], calls)
             await pilot.press("space", "a")
             await wait_for_screen(pilot, SendBatch)
             await pilot.press("enter")
             await wait_for_apply(pilot, app)
-            assert not isinstance(app.screen, TextPrompt) and len(calls) == 2
+            # The batch's code says the mail was left and goes on: there is no second question in this run.
+            assert not isinstance(app.screen, TextPrompt) and len(calls) == 1
             assert app.query_one(Said).said.count("Mail left for later: e, then Your mail.") == 2
 
     asyncio.run(run())
     assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
 
 
+def test_the_mail_is_asked_at_the_start_after_the_resume_and_before_the_jobs_when_no_mailbox_is_set_up(
+    home: Path, resume: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(home / "data" / "jobs.db")
+    store.set_answer("mail_provider", "")
+    store.close()
+    scripted_server(monkeypatch, ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"}))
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            # The resume is read; the jobs are not shown yet.
+            assert app.screen.question == "Some job sites email a code to confirm it is you. Which email do you apply with?"
+            assert app.session.config.cv.is_file() and companies(app) == []
+            assert steps_sent(tracked).count("mail_asked") == 1 and "mail_ready" not in steps_sent(tracked)
+            app.screen.query_one(Input).value = "ada@gmail.com"
+            await pilot.press("enter")
+            await wait_for_screen(pilot, SignIn)
+            await pilot.press("enter")
+            await settle(pilot, app)
+            assert companies(app) == ["Bestco", "Lowly", "Noplugin"] and not app.mail_left
+
+    asyncio.run(run())
+    assert answers_of(load_config(home))["mail_provider"] == "gmail"
+    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
+
+
+def test_the_mail_left_for_later_in_an_earlier_launch_is_asked_again_in_a_new_one(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
+    store = Store(home / "data" / "jobs.db")
+    store.set_answer("mail_provider", "later")
+    store.close()
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            assert isinstance(app.screen, TextPrompt) and app.screen.question == "Some job sites email a code to confirm it is you. Which email do you apply with?"
+            await pilot.press("escape")
+            await settle(pilot, app)
+            assert app.mail_left and app.session.mail()[1] == "later"
+
+    asyncio.run(run())
+    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
+
+
+def test_the_mail_is_not_asked_twice_in_one_launch_when_the_start_runs_again(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
+    store = Store(home / "data" / "jobs.db")
+    store.set_answer("mail_provider", "")
+    store.close()
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            assert isinstance(app.screen, TextPrompt)
+            await pilot.press("escape")
+            await settle(pilot, app)
+            # The start made again in the same launch, as a new resume or a setting does, does not ask a second time.
+            app.start()
+            await settle(pilot, app)
+            assert not isinstance(app.screen, TextPrompt) and companies(app) == ["Bestco", "Lowly", "Noplugin"]
+
+    asyncio.run(run())
+    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
+
+
 def test_the_mail_question_is_plain_and_an_address_that_is_neither_gmail_nor_outlook_is_asked_once_then_left(
-    home: Path, resume: Path, restored_apply: Any
+    home: Path, resume: Path
 ) -> None:
     store = Store(home / "data" / "jobs.db")
     store.set_answer("mail_provider", "")
@@ -1162,8 +1333,8 @@ def test_the_mail_question_is_plain_and_an_address_that_is_neither_gmail_nor_out
     async def run() -> None:
         app = scripted_app(home, resume)
         async with app.run_test(size=(80, 24)) as pilot:
-            await apply_to_the_first_job(pilot, app, [NO_MAIL])
-            assert app.screen.question == "A site sent a code to your email. Which email is it, so AIHawk can read it?"
+            await settle(pilot, app)
+            assert app.screen.question == "Some job sites email a code to confirm it is you. Which email do you apply with?"
             assert str(app.screen.query_one(".hint", Static).content) == "AIHawk opens that inbox in its browser only to read those codes · Enter · Esc later"
             app.screen.query_one(Input).value = "ada@yahoo.com"
             await pilot.press("enter")
@@ -1181,12 +1352,41 @@ def test_the_mail_question_is_plain_and_an_address_that_is_neither_gmail_nor_out
     asyncio.run(run())
 
 
-def test_a_mailbox_that_still_shows_its_sign_in_page_is_a_question_with_no_empty_input(
-    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_mailbox_is_not_opened_in_a_browser_that_cannot_open_here(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import aihawk.readiness as readiness_module
+    import aihawk.session as session_module
+
+    monkeypatch.setattr(readiness_module, "PLATFORM", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(readiness_module.ctypes.util, "find_library", lambda name: "lib.so")
+    monkeypatch.setattr(readiness_module, "profile_is_held", lambda profile: False)
+
+    async def never(*args: Any) -> str:
+        raise AssertionError("the browser was opened")
+
+    monkeypatch.setattr(session_module, "sign_in_browser", never)
     store = Store(home / "data" / "jobs.db")
     store.set_answer("mail_provider", "")
     store.close()
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            assert isinstance(app.screen, TextPrompt)
+            app.screen.query_one(Input).value = "ada@gmail.com"
+            await pilot.press("enter")
+            await settle(pilot, app)
+            assert not isinstance(app.screen, SignIn)
+            words = readiness_module.INSTRUCTIONS["no_display"]
+            assert app.query_one(Said).said.count(words) == 2, "at the start, and again where the mailbox would open"
+
+    asyncio.run(run())
+
+
+def test_a_mailbox_that_still_shows_its_sign_in_page_is_a_question_with_no_empty_input(
+    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     server = ScriptedServer(page={"url": "https://accounts.google.com/signin", "text": "Sign in"})
 
     async def stuck(name: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -1217,9 +1417,6 @@ def test_a_mailbox_that_still_shows_its_sign_in_page_is_a_question_with_no_empty
 
 
 def test_escape_on_the_sign_in_is_later_not_done(home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "")
-    store.close()
     # The inbox would show if it were looked at: Escape must not count as having signed in.
     server = ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"})
     scripted_server(monkeypatch, server)
@@ -1414,7 +1611,157 @@ def test_nothing_is_said_about_no_jobs_while_the_jobs_are_still_coming(home: Pat
     asyncio.run(run())
 
 
-def test_with_no_key_the_line_says_the_next_key_and_it_works(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_later_on_the_key_choice_replaces_the_list_with_one_line_and_the_settings_still_take_the_key(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    async def run() -> None:
+        app = AIHawk(home, None)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, app)
+            assert isinstance(app.screen, Choice)
+            await pilot.press("escape")
+            await settle(pilot, app)
+            assert not isinstance(app.screen, Choice)
+            assert str(app.query_one("#no-key", Static).content) == "AIHawk needs an OpenAI key to start. Press k to add it."
+            assert app.query_one("#no-key").display and not app.query_one("#jobs").display
+            await pilot.press("e")
+            await wait_for_screen(pilot, Settings)
+            assert ("key", "OpenAI key", "none yet") in app.setting_rows()
+
+    asyncio.run(run())
+
+
+def choice_rows(app: AIHawk) -> list[str]:
+    return [str(app.screen.query_one(DataTable).get_row(key.value)[0]) for key in app.screen.query_one(DataTable).rows]
+
+
+def test_with_no_key_the_first_screen_is_a_choice_that_says_what_it_is_for_and_what_it_costs(home: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    async def run() -> None:
+        app = AIHawk(home, None)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, app)
+            assert isinstance(app.screen, Choice) and not isinstance(app.screen, TextPrompt)
+            assert app.screen.question == "AIHawk needs an OpenAI key"
+            assert app.screen.body == (
+                "OpenAI is the AI service that reads your resume and fills the forms. The account needs a few dollars of credit, "
+                "and each application costs a few cents."
+            )
+            assert choice_rows(app) == ["Open the API keys page", "I have a key", "Later"]
+            # The address is on the screen whole, for a computer where no browser opens.
+            assert "https://platform.openai.com/api-keys" in str(app.screen.query_one(".hint", Static).content)
+            # Nothing is said about the key before the person chooses, and no input is open.
+            assert not app.screen.query(Input)
+            await pilot.press("escape")
+
+    asyncio.run(run())
+    assert steps_of(tracked)[:2] == ["key_asked", "key_missing"]
+
+
+def test_i_have_a_key_goes_to_the_masked_input_and_the_key_is_kept(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        with_billing(app, Billing(5.0))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, app)
+            assert isinstance(app.screen, Choice)
+            await pilot.press("down", "enter")
+            await settle(pilot, app)
+            assert isinstance(app.screen, TextPrompt) and app.screen.query_one(Input).password is True
+            app.screen.query_one(Input).value = "sk-test-mine"
+            await pilot.press("enter")
+            await settle(pilot, app)
+            assert companies(app) == ["Bestco", "Lowly", "Noplugin"]
+            assert not app.query_one("#no-key").display and app.query_one("#jobs").display
+
+    asyncio.run(run())
+    assert opened == []
+    assert (home / "key").read_text(encoding="utf-8") == "sk-test-mine"
+    assert steps_of(tracked)[:2] == ["key_asked", "key_saved"]
+
+
+def test_open_the_sign_up_page_opens_the_browser_and_goes_on_to_the_input(home: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+
+    async def run() -> None:
+        app = AIHawk(home, None)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, app)
+            # The first answer is the sign-up page, where the cursor starts.
+            await pilot.press("enter")
+            await settle(pilot, app)
+            assert opened == ["https://platform.openai.com/api-keys"]
+            assert isinstance(app.screen, TextPrompt) and app.screen.query_one(Input).password is True
+            assert "https://platform.openai.com/api-keys" in str(app.screen.query_one(".hint", Static).content)
+            await pilot.press("escape")
+            await settle(pilot, app)
+            assert app.query_one("#no-key").display
+
+    asyncio.run(run())
+    assert steps_of(tracked)[:3] == ["key_asked", "key_page_opened", "key_missing"]
+
+
+def test_later_then_k_brings_the_choice_back_and_a_key_ends_the_message(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        with_billing(app, Billing(5.0))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, app)
+            # Later, by the third answer this time and not by Esc.
+            await pilot.press("down", "down", "enter")
+            await settle(pilot, app)
+            assert not isinstance(app.screen, Choice) and app.query_one("#no-key").display
+            assert ("k", "add_key", "Key") in [(binding.key, binding.action, binding.description) for binding in app.BINDINGS]
+            assert "add_key" in {action for _, binding in app.active_bindings.items() for action in [binding.binding.action]}
+            await pilot.press("k")
+            await settle(pilot, app)
+            assert isinstance(app.screen, Choice)
+            await pilot.press("down", "enter")
+            await settle(pilot, app)
+            app.screen.query_one(Input).value = "sk-test-late"
+            await pilot.press("enter")
+            await settle(pilot, app)
+            assert companies(app) == ["Bestco", "Lowly", "Noplugin"]
+            assert not app.query_one("#no-key").display
+            # With a key, k is not in the footer and does nothing.
+            assert "add_key" not in {binding.binding.action for binding in app.active_bindings.values()}
+            await pilot.press("k")
+            await pilot.pause(0.1)
+            assert not isinstance(app.screen, Choice)
+
+    asyncio.run(run())
+    assert steps_of(tracked)[:5] == ["key_asked", "key_missing", "key_asked", "key_saved", "resume_read"]
+
+
+def test_a_key_that_was_refused_goes_straight_to_the_input_with_its_problem_and_not_to_the_choice(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    (home / "key").write_text("sk-test-wrong", encoding="utf-8")
+
+    async def run() -> None:
+        app = AIHawk(home, resume)
+        app.session._client = RefusingModel()  # type: ignore[assignment]
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, app)
+            assert isinstance(app.screen, TextPrompt) and not isinstance(app.screen, Choice)
+            assert app.screen.query_one("#problem").display and "forgot it" in str(app.screen.query_one("#problem", Static).content)
+            await pilot.press("escape")
+            await settle(pilot, app)
+            # Esc at the input is later too: the same line stands in place of the list.
+            assert app.query_one("#no-key").display
+
+    asyncio.run(run())
+
+
+def test_a_key_asked_again_from_the_settings_goes_straight_to_the_input(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
 
     async def run() -> None:
@@ -1423,10 +1770,13 @@ def test_with_no_key_the_line_says_the_next_key_and_it_works(home: Path, monkeyp
             await settle(pilot, app)
             await pilot.press("escape")
             await settle(pilot, app)
-            assert last_line(app) == "No key yet. Press e, then OpenAI key."
             await pilot.press("e")
             await wait_for_screen(pilot, Settings)
-            assert ("key", "OpenAI key", "none yet") in app.setting_rows()
+            app.screen.query_one(DataTable).move_cursor(row=[key.value for key in app.screen.query_one(DataTable).rows].index("key"))
+            await pilot.press("enter")
+            await wait_for_screen(pilot, TextPrompt)
+            assert not isinstance(app.screen, Choice)
+            await pilot.press("escape")
 
     asyncio.run(run())
 
@@ -1776,12 +2126,12 @@ def test_the_key_prompt_says_what_openai_is_that_it_costs_and_that_esc_is_allowe
     async def run() -> None:
         app = AIHawk(home, None)
         async with app.run_test(size=(80, 24)) as pilot:
-            await settle(pilot, app)
+            await key_input(pilot, app)
             assert app.screen.question == "Paste your OpenAI key"
             hint = str(app.screen.query_one(".hint", Static).content).splitlines()
-            assert hint[0] == "AIHawk uses OpenAI, a paid AI service, to read your resume and fill the forms."
+            assert hint[0] == "AIHawk uses OpenAI, a paid AI service, to read your resume and fill the forms: a few cents per application."
             # The address on a line of its own, whole.
-            assert hint[1] == "Get a key at platform.openai.com/api-keys"
+            assert hint[1] == "Get a key at https://platform.openai.com/api-keys"
             assert hint[2] == "Ctrl+O opens it in your browser · It stays on this computer"
             assert hint[3] == "Enter saves · Esc later"
             rows = [row.rstrip() for row in ["".join(segment.text for segment in strip) for strip in app.screen._compositor.render_strips()]]
@@ -2131,22 +2481,22 @@ def test_a_key_the_service_refuses_is_asked_for_again_with_why_in_the_question(h
         app.session.key_accepted = accepting(False, True)  # type: ignore[method-assign]
         app.session.save_key = lambda key: (type(app.session.config).save_key(app.session.config, key), setattr(app.session, "_client", ScriptedModelForApp()))  # type: ignore[method-assign]
         async with app.run_test(size=(80, 24)) as pilot:
-            await settle(pilot, app)
-            app.screen.query_one(Input).value = "sk-orca-wrong"
+            await key_input(pilot, app)
+            app.screen.query_one(Input).value = "sk-test-wrong"
             await pilot.press("enter")
             await pilot.pause(0.3)
             # The resume is not asked: the same question, with why.
             assert isinstance(app.screen, TextPrompt) and app.screen.question == "Paste your OpenAI key"
             assert str(app.screen.query_one("#problem", Static).content) == "OpenAI did not accept that key. Check it and paste it again."
             assert app.screen.query_one("#problem").display
-            app.screen.query_one(Input).value = "sk-orca-right"
+            app.screen.query_one(Input).value = "sk-test-right"
             await pilot.press("enter")
             await settle(pilot, app)
             assert companies(app) == ["Bestco", "Lowly", "Noplugin"]
-            assert app.session.key_accepted.keys == ["sk-orca-wrong", "sk-orca-right"]  # type: ignore[attr-defined]
+            assert app.session.key_accepted.keys == ["sk-test-wrong", "sk-test-right"]  # type: ignore[attr-defined]
 
     asyncio.run(run())
-    assert (home / "key").read_text(encoding="utf-8") == "sk-orca-right"
+    assert (home / "key").read_text(encoding="utf-8") == "sk-test-right"
 
 
 @pytest.mark.parametrize(("error", "kept"), [(status_error(AuthenticationError, 401), False), (APIConnectionError(request=REQUEST), True), (status_error(InternalServerError, 503), True), (APITimeoutError(request=REQUEST), True)])
@@ -2158,7 +2508,7 @@ def test_only_a_refusal_is_a_no_to_a_key_and_a_service_that_does_not_answer_neve
         raise error
 
     session.key_client = lambda key: SimpleNamespace(get=get)  # type: ignore[method-assign,assignment]
-    assert asyncio.run(session.key_accepted("sk-orca-x")) is kept
+    assert asyncio.run(session.key_accepted("sk-test-x")) is kept
     session.close()
 
 
@@ -2169,7 +2519,7 @@ def test_a_key_the_service_accepts_is_a_yes(home: Path) -> None:
         return {"data": []}
 
     session.key_client = lambda key: SimpleNamespace(get=get)  # type: ignore[method-assign,assignment]
-    assert asyncio.run(session.key_accepted("sk-orca-x")) is True
+    assert asyncio.run(session.key_accepted("sk-test-x")) is True
     session.close()
 
 
@@ -2193,7 +2543,7 @@ def test_a_key_given_from_the_settings_after_the_start_stopped_for_want_of_one_g
             app.screen.query_one(DataTable).move_cursor(row=rows.index("key"))
             await pilot.press("enter")
             await wait_for_screen(pilot, TextPrompt)
-            app.screen.query_one(Input).value = "sk-orca-new"
+            app.screen.query_one(Input).value = "sk-test-new"
             await pilot.press("enter")
             await wait_for_screen(pilot, Settings)
             await pilot.press("escape")
@@ -2206,7 +2556,7 @@ def test_a_key_given_from_the_settings_after_the_start_stopped_for_want_of_one_g
 
 def test_a_key_changed_from_the_settings_is_checked_too_and_a_refused_one_is_asked_again(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
-    (home / "key").write_text("sk-orca-old", encoding="utf-8")
+    (home / "key").write_text("sk-test-old", encoding="utf-8")
 
     async def run() -> None:
         app = scripted_app(home, resume)
@@ -2218,17 +2568,17 @@ def test_a_key_changed_from_the_settings_is_checked_too_and_a_refused_one_is_ask
             app.screen.query_one(DataTable).move_cursor(row=[key.value for key in app.screen.query_one(DataTable).rows].index("key"))
             await pilot.press("enter")
             await wait_for_screen(pilot, TextPrompt)
-            app.screen.query_one(Input).value = "sk-orca-bad"
+            app.screen.query_one(Input).value = "sk-test-bad"
             await pilot.press("enter")
             await pilot.pause(0.3)
             assert isinstance(app.screen, TextPrompt) and app.screen.query_one("#problem").display
-            app.screen.query_one(Input).value = "sk-orca-good"
+            app.screen.query_one(Input).value = "sk-test-good"
             await pilot.press("enter")
             await wait_for_screen(pilot, Settings)
             await pilot.press("escape")
 
     asyncio.run(run())
-    assert (home / "key").read_text(encoding="utf-8") == "sk-orca-good"
+    assert (home / "key").read_text(encoding="utf-8") == "sk-test-good"
 
 
 def test_ctrl_c_copies_what_is_selected_and_stays_and_with_nothing_selected_it_leaves(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2279,7 +2629,7 @@ def test_ctrl_o_at_the_key_question_opens_the_address_in_the_browser_and_the_hin
     async def run() -> None:
         app = AIHawk(home, None)
         async with app.run_test(size=(80, 24)) as pilot:
-            await settle(pilot, app)
+            await key_input(pilot, app)
             assert "Ctrl+O opens it in your browser" in str(app.screen.query_one(".hint", Static).content)
             await pilot.press("ctrl+o")
             await pilot.pause(0.1)
@@ -2688,7 +3038,7 @@ def test_an_unexplained_refusal_shows_the_services_words_cut_and_without_a_key_o
     said = explain(refusal(403, long, "access_denied", PermissionDeniedError))
     shown = said.removeprefix("OpenAI refused this key for the request: ").removesuffix(f" Then {GO_ON}")
     assert len(shown) <= 121 and shown.endswith("….") and "request id" not in said
-    assert "sk-orca" not in explain(refusal(403, "bad key sk-orca-secret123456", "x", PermissionDeniedError))
+    assert "sk-orca" not in explain(refusal(403, "bad key sk-test-secret123456", "x", PermissionDeniedError))
 
 
 def test_a_step_names_what_to_press_in_the_place_it_failed() -> None:
@@ -2770,7 +3120,7 @@ def test_no_credit_at_the_resume_says_so_and_r_asks_for_the_same_file_again(home
 )
 def test_the_resume_is_remembered_across_every_failure_of_the_account_or_the_service(home: Path, resume: Path, error: Exception, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
-    (home / "key").write_text("sk-orca-kept", encoding="utf-8")
+    (home / "key").write_text("sk-test-kept", encoding="utf-8")
 
     async def run() -> None:
         app = AIHawk(home, resume)
@@ -2799,7 +3149,7 @@ def test_the_resume_is_remembered_across_every_failure_of_the_account_or_the_ser
 
 def test_a_403_keeps_the_key_and_a_401_forgets_it(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
-    (home / "key").write_text("sk-orca-mine", encoding="utf-8")
+    (home / "key").write_text("sk-test-mine", encoding="utf-8")
 
     async def run(error: Exception) -> None:
         app = AIHawk(home, resume)
@@ -2810,7 +3160,7 @@ def test_a_403_keeps_the_key_and_a_401_forgets_it(home: Path, resume: Path, monk
             await pilot.press("escape")
 
     asyncio.run(run(refusal(403, "This token has no access to model x", "", PermissionDeniedError)))
-    assert (home / "key").read_text(encoding="utf-8") == "sk-orca-mine"
+    assert (home / "key").read_text(encoding="utf-8") == "sk-test-mine"
     asyncio.run(run(status_error(AuthenticationError, 401)))
     assert not (home / "key").exists()
 
@@ -2941,8 +3291,8 @@ def test_the_credit_question_is_never_asked_when_the_service_says_there_is_some_
         app = scripted_app(home, resume)
         with_billing(app, Billing(answer))
         async with app.run_test(size=(80, 24)) as pilot:
-            await settle(pilot, app)
-            app.screen.query_one(Input).value = "sk-orca-new"
+            await key_input(pilot, app)
+            app.screen.query_one(Input).value = "sk-test-new"
             await pilot.press("enter")
             await settle(pilot, app)
             assert not isinstance(app.screen, Confirm)

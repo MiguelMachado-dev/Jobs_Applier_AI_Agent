@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import ctypes.util
 import hashlib
 import json
 import os
-import platform
 import re
 import sys
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -28,11 +27,14 @@ from urllib.parse import urlsplit
 import openai
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import CallToolResult, TextContent
 from openai import AsyncOpenAI
 
-from aihawk.config import DRY_RUN_ENV, KEY_ENV, dry_run
+from aihawk.config import DEFAULT_BASE_URL, DEFAULT_MODEL, DRY_RUN_ENV, KEY_ENV, dry_run
 from aihawk.database import Job
 from aihawk.llm import SPEND, act, not_answering, structured
+from aihawk.readiness import WHY_NOT_SENT as BLOCKER_WHY
+from aihawk.readiness import browser_blockers, cause_named
 from aihawk.store import Proof, safe_name
 
 OPEN_DEADLINE_S = 900.0
@@ -86,46 +88,8 @@ WHY_NOT_SENT = {
     "budget": "your OpenAI budget for this month is used up",
     "model_not_allowed": "this key is not allowed to use the models AIHawk needs",
     "refused_other": "OpenAI refused this key for the request",
-    "no_browser_here": "the browser has no version for this computer",
-    "no_display": "the browser needs a desktop",
-    "browser_libraries": "the browser needs a few system packages",
+    **BLOCKER_WHY,
 }
-
-PLATFORM = sys.platform
-MACHINE = platform.machine()
-# What the browser needs on Linux, which the person is told when it is missing: the first line is for Ubuntu 24.04, whose
-# libraries have a t64 in their names, and the second for Debian and the Ubuntus before it. Both checked with apt on 2026-11-12.
-APT_LINE = (
-    "sudo apt-get install -y libgtk-3-0t64 libasound2t64 libx11-xcb1 libdbus-glib-1-2"
-    " || sudo apt-get install -y libgtk-3-0 libasound2 libx11-xcb1 libdbus-glib-1-2"
-)
-
-
-def no_browser_here() -> str:
-    """What to tell a person whose computer the browser has no version for; empty when it has one. The engine is built for
-    Windows and for Linux on x86-64: on a Mac, or a Linux of another kind, AIHawk finds and scores the jobs and cannot
-    send an application."""
-    if PLATFORM == "darwin":
-        return "On a Mac AIHawk finds and scores jobs, but cannot send applications yet: its browser has no Mac version."
-    if PLATFORM.startswith("linux") and MACHINE.lower() not in ("x86_64", "amd64"):
-        return "On this computer AIHawk finds and scores jobs, but cannot send applications yet: its browser has no version for it."
-    return ""
-
-
-def missing_for_the_browser() -> tuple[str, str] | None:
-    """Why the browser cannot open here, and what to tell the person; None when it can. It has no version for some
-    computers. On Linux it opens a window: with no desktop, or without the libraries a window needs, it cannot, and trying
-    would only wait for a download and then fail."""
-    if words := no_browser_here():
-        return "no_browser_here", words
-    if not PLATFORM.startswith("linux"):
-        return None
-    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-        return "no_display", "The browser needs a desktop: run AIHawk on a computer with a screen."
-    if ctypes.util.find_library("gtk-3") is None:
-        return "browser_libraries", f"The browser needs a few system packages. On Debian or Ubuntu: {APT_LINE}"
-    return None
-
 
 def why_not_sent(reason: str) -> str:
     """Why a job was not sent, in plain words; empty when no reason was kept (a job tried before reasons were)."""
@@ -156,6 +120,12 @@ LOOP_CYCLE, LOOP_WARN, LOOP_STOP = 5, 3, 5
 # after LOOP_CHECK_AFTER turns, every LOOP_CHECK_EVERY, it reads the last LOOP_CHECK_CALLS calls and the run stops when it
 # is sure, at LOOP_CHECK_SURE or more. On iCIMS a form went round a cycle of some 25 calls, filling, uploading and wiping.
 LOOP_CHECK_AFTER, LOOP_CHECK_EVERY, LOOP_CHECK_CALLS, LOOP_CHECK_SURE = 30, 10, 20, 0.9
+# The browser types at a human pace, about 3 characters a second (250-380 ms each), so a long text outlives the 45 seconds one
+# answer may wait: the server answers that it goes on in the background and refuses actions until it ends. A model left to poll
+# for that spent minutes on screenshots and status, and the loop check stopped the run as stuck (20 of 28 stuck runs). _Patient waits
+# for it, reading only the server's structured typing state. It waits at most TYPING_S_PER_CHAR for each character of the
+# text (the slowest pace measured is 0.38) and TYPING_MARGIN_S over, never past TYPING_MAX_S; 2,000 characters take 8 to 13 minutes.
+TYPING_POLL_S, TYPING_S_PER_CHAR, TYPING_MARGIN_S, TYPING_MAX_S = 3.0, 0.5, 60.0, 900.0
 LOOP_CHECK_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -187,15 +157,16 @@ FINISH_TOOL = {
                     "type": "string",
                     "enum": ["ready", "blocked"],
                     "description": "ready: every required field is filled. blocked: the form cannot be used (a puzzle "
-                    "captcha, a login, a closed posting, a broken page).",
+                    "captcha, a sign-in you cannot get past, a closed posting, a broken page).",
                 },
                 "blocked_by": {
                     "type": "string",
                     "enum": ["none", *BLOCKED_BY],
                     "description": "none when ready. When blocked, what stopped you: captcha (a puzzle or image challenge), "
                     "login (an account you cannot make or sign in to), closed (the posting is closed or gone), broken_page "
-                    "(the page does not work), missing_info (a required answer that neither the CV nor the answers give), "
-                    "other.",
+                    "(the page does not work), missing_info (a required identifying number, code or street address, a third "
+                    "person's details, or a qualification, licence, clearance or past employer that neither the CV nor the answers "
+                    "give: anything else is worked out, never this), other.",
                 },
                 "summary": {"type": "string", "description": "What you wrote in each field, or why you are blocked."},
                 "submit_selector": {"type": "string", "description": "CSS selector of the control that sends the form; empty unless ready."},
@@ -208,16 +179,19 @@ FINISH_TOOL = {
 SYSTEM = """\
 You fill in one job application form in a browser, for the candidate, from the CV and answers given to you.
 
-- Fill every required field. Take what those two texts say, and work out what they imply: years of experience, level,
-  languages, where the candidate can work, a start date. Employers, titles, dates and degrees come from the CV as written.
-- A question of fact about the candidate, such as whether they worked for this company or hold a licence, is answered yes
-  only where the CV or the answers say so. A name that merely resembles another is not an answer.
-- A required field they give you nothing for: a written one says "Please see my attached CV", in the form's language; a
-  list or a yes or no takes the closest option; a number takes the most plausible one. Leave optional fields they do not
-  answer empty.
-- That fallback never invents a fact about the candidate: a reference's name, a licence or certificate number, a
-  qualification they do not claim. A required field that asks for one ends the form: call finish_form with status blocked
-  and name that field. This is the one case where a required field is left for the person.
+- Fill every required field from the CV and the answers, and work out what they imply: years of experience, level,
+  languages, where the candidate can work. Employers, titles, dates and degrees come from the CV as written.
+- Where they say nothing, give the most plausible answer for this candidate, in the form's language, and do not stop for
+  it: the closest list option; a salary that fits the role, seniority and country, or the form's "negotiable" or range
+  option; one month's notice or as soon as possible for notice, start and interview dates; yes to relocating or
+  travelling; the company's careers site as how they heard of the job; a short cover letter from the CV and the
+  posting; city and country from the CV, the city's main postal code; "prefer not to say" for pronouns or a title;
+  otherwise "Please see my attached CV". Leave optional fields empty.
+- Only three things are never guessed, and a required field asking for one ends the form: call finish_form with status
+  blocked, blocked_by missing_info, and name the field. An identifying number, code or street address (national ID, tax
+  code, passport, licence or certificate number); a third person's details (a reference's name or contact); a
+  qualification, licence, clearance or past employer they do not claim. A yes or no about those, or whether they worked
+  for this company, is yes only where the texts say so, else no, and stops nothing.
 - Tick the boxes the form requires.
 - Decline optional demographic questions (gender, ethnicity, disability, veteran status) with the form's "prefer not
   to say" option unless the answers text gives an answer.
@@ -228,7 +202,10 @@ You fill in one job application form in a browser, for the candidate, from the C
   CSS selector of the submit control. Status ready needs that selector: with no selector for it, report blocked.
 - An action that leaves the page as it was will not work the second time: never repeat it, do something else. A key that
   scrolls nothing means the form scrolls inside its own container: read and reach its fields with browser_evaluate.
-- A captcha shown as a box to tick: click it. A puzzle or image challenge, a login wall or a closed posting: call
+- A required field or control the page still refuses after three different tries, or a stop the instructions for that
+  site name, ends the form: call finish_form with status blocked and name it. Going on trying is worse than stopping.
+- A captcha shown as a box to tick: click it. A puzzle or image challenge, a closed posting, or a sign-in page you
+  cannot get past by signing in or making the account as the next rule and the instructions for that site say: call
   finish_form with status blocked.
 - Never sign in, register or apply through another account: no "Sign in with", "Register with", "Continue with" or
   "Apply with" Google, LinkedIn, Apple, Indeed or anything else, on any site. An account is made by hand on the site's own
@@ -295,6 +272,9 @@ class Outcome:
     # The fields the page's own validation refused, each with its message, when the form stayed as it was after the click for
     # that reason: the form goes back to the model once with them.
     invalid: str = ""
+    # When the watch stopped the run for going round in circles: how (repeat | judge), at which turn, and the count of each tool
+    # name in its last calls. For the makers, with nothing of the person, the job or the page: see _Watch._stopped.
+    stuck: dict[str, Any] | None = None
 
     @property
     def needs_mail(self) -> bool:
@@ -312,6 +292,7 @@ class Report:
     blocked_by: str = ""
     made_account: bool = False
     steps: int = 0
+    stuck: dict[str, Any] | None = None
 
 
 def instructions(guidance: str, page_rules: str = "") -> str:
@@ -382,9 +363,25 @@ def _trim_readings(messages: list[Any]) -> None:
         message["content"] = message["content"][:READING_HEAD] + EARLIER_READING
 
 
-def _blocked(summary: str, reason: str, steps: int) -> Report:
+def _blocked(summary: str, reason: str, steps: int, stuck: dict[str, Any] | None = None) -> Report:
     """A run that ends before the form is ready, as finish_form would report it, with why in one word."""
-    return Report("blocked", summary, blocked_by=reason, steps=steps)
+    return Report("blocked", summary, blocked_by=reason, steps=steps, stuck=stuck)
+
+
+def judge_model(client_base_url: object, model: str) -> str:
+    """The model that reads a run's last calls to say whether it is stuck. On the default service it is DEFAULT_MODEL, whatever model
+    fills the form: a weak forms model judging its own loop did not see it (242 of the 281 applications that ended stuck came
+    from one computer on a small model, which judged its own runs). The client's own address decides, not a constant: where it
+    points elsewhere DEFAULT_MODEL may not exist, and a check that fails ends nothing, so there the person's model, the only
+    one known to exist, judges."""
+    host = urlsplit(str(client_base_url)).hostname
+    return DEFAULT_MODEL if host and host == urlsplit(DEFAULT_BASE_URL).hostname else model
+
+
+def _tool_name(name: str) -> str:
+    """A tool's name as it may be counted for the makers: only the browser server's own kind of name, since a model can call
+    anything, and a name it made up could hold what it should not."""
+    return name if name == "finish_form" or re.fullmatch(r"browser_[a-z0-9_]{1,40}", name) else "other"
 
 
 @dataclass
@@ -402,6 +399,8 @@ class _Watch:
         self.calls: list[_Call] = []
         self.idle = self.turns = self.visits = 0
         self.warned = self.in_mailbox = False
+        # Where a run that this watch stopped went round in circles, for the makers: see _stopped.
+        self.stuck: dict[str, Any] | None = None
 
     def talked(self) -> str:
         """A reply with no tool call; why the run ends, or ""."""
@@ -435,12 +434,20 @@ class _Watch:
                 return cycle
         return 0
 
+    def _stopped(self, by: str) -> None:
+        """Notes how the run was stopped, `by` the exact repeat, the judge, or idle (IDLE_STOP answers with no tool call in a
+        row), with the turn and how many calls of each tool the last LOOP_CHECK_CALLS were. Tool names only: no argument, selector, value or answer, and nothing from a page."""
+        counts = Counter(_tool_name(call.name) for call in self.calls[-LOOP_CHECK_CALLS:])
+        self.stuck = {"by": by, "turn": self.turns, "calls": dict(counts.most_common())}
+
     async def after(self, client: AsyncOpenAI, model: str) -> tuple[str, str]:
         """At the end of a turn: why the run ends, and what the model is told; each "" when there is nothing."""
         if cycle := self._repeats(LOOP_STOP):
+            self._stopped("repeat")
             calls = ", ".join(call.name for call in self.calls[-cycle:])
             return f"Stopped going round in circles: {calls}, the same {cycle} call(s) {LOOP_STOP} times in a row with the same results.", ""
         if self.turns >= LOOP_CHECK_AFTER and (self.turns - LOOP_CHECK_AFTER) % LOOP_CHECK_EVERY == 0 and (why := await self._stuck(client, model)):
+            self._stopped("judge")
             return f"Stopped going round in circles: {why}", ""
         cycle = self._repeats(LOOP_WARN)
         warning = "" if self.warned or not cycle else (
@@ -454,7 +461,8 @@ class _Watch:
         """Why the run is going round in circles, when a model reading its last calls is sure of it; "" otherwise."""
         lines = "\n".join(call.line for call in self.calls[-LOOP_CHECK_CALLS:])
         try:
-            verdict = await patiently(lambda: structured(client, model, LOOP_CHECK_SYSTEM, lines, "loop_check", LOOP_CHECK_SCHEMA))
+            judge = judge_model(getattr(client, "base_url", ""), model)
+            verdict = await patiently(lambda: structured(client, judge, LOOP_CHECK_SYSTEM, lines, "loop_check", LOOP_CHECK_SCHEMA))
         except Exception:  # noqa: BLE001  A check that fails leaves the run to go on.
             return ""
         return str(verdict.get("reason", "")) if verdict.get("stuck") and float(verdict.get("confidence", 0)) >= LOOP_CHECK_SURE else ""
@@ -487,7 +495,8 @@ async def fill_form(session: Browser, tools: list[dict[str, Any]], client: Async
         messages.append(message.model_dump(exclude_none=True))
         if not message.tool_calls:
             if why := watch.talked():
-                return _blocked(why, STUCK, watch.turns)
+                watch._stopped("idle")
+                return _blocked(why, STUCK, watch.turns, watch.stuck)
             messages.append({"role": "user", "content": "Use the tools, and end with finish_form."})
             continue
         watch.turn()
@@ -522,7 +531,7 @@ async def fill_form(session: Browser, tools: list[dict[str, Any]], client: Async
         _trim_readings(messages)
         why, warning = await watch.after(client, model)
         if why:
-            return _blocked(why, STUCK, watch.turns)
+            return _blocked(why, STUCK, watch.turns, watch.stuck)
         if warning:
             messages.append({"role": "user", "content": warning})
         if seen:
@@ -640,12 +649,90 @@ async def submit_and_verify(session: Browser, client: AsyncOpenAI, model: str, s
     return Outcome("unconfirmed", f"{summary}\nClicked, not confirmed by the page: {verdict['evidence']}", proof=proof)
 
 
+def _typing(result: Any) -> dict[str, Any] | None:
+    """The browser server's structured account of its typing in this answer, or None when the answer has none."""
+    structured = getattr(result, "structuredContent", None)
+    state = structured.get("typing") if isinstance(structured, dict) else None
+    return state if isinstance(state, dict) else None
+
+
+def _said(text: str, result: Any = None) -> CallToolResult:
+    """An answer of ours in the server's shape: `text` first, then what `result` had, as it was."""
+    parts = [TextContent(type="text", text=text), *(result.content if result is not None else [])]
+    return CallToolResult(content=parts, structuredContent=getattr(result, "structuredContent", None), isError=bool(getattr(result, "isError", False)))
+
+
+class _Patient:
+    """The browser as every caller sees it: a call returns when the browser has finished what it was asked. The server answers
+    a typing too long for one call early, and refuses actions until it ends (the invisible-playwright-mcp's `typing` state, in
+    structuredContent). That wait is here, not left to the model, which polled and was stopped as stuck. The polls are not seen
+    by the model, nor counted by the watch; `on_wait` tells the trace, one line at each end."""
+
+    def __init__(self, session: Browser) -> None:
+        self.session = session
+        self.on_wait: Callable[[str], None] = lambda line: None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.session, name)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, _retry: bool = True) -> Any:
+        result = await self.session.call_tool(name, arguments)
+        state = _typing(result)
+        if state is None and result.isError and name != "browser_status":
+            # Only browser_type says it is refused for a typing; any other refusal may be one, and the status says.
+            state = _typing(await self.session.call_tool("browser_status", self._which(arguments)))
+        if not state or state.get("state") != "typing" or (result.isError and not _retry):
+            return result
+        ended, status = await self._until_ended(state, arguments)
+        if not ended:  # the ceiling, or a status that cannot be read: the server's last word, as it is
+            return status
+        outcome = self._outcome(_typing(status))
+        if not result.isError:  # a typing that outlived the call that started it: this is that call's answer
+            return _said(outcome)
+        return _said(outcome, await self.call_tool(name, arguments, _retry=False))  # the action it refused, now the browser is free
+
+    @staticmethod
+    def _which(arguments: dict[str, Any] | None) -> dict[str, Any]:
+        return {"browser": arguments["browser"]} if arguments and arguments.get("browser") else {}
+
+    async def _until_ended(self, state: dict[str, Any], arguments: dict[str, Any] | None) -> tuple[bool, Any]:
+        """Whether the typing ended, and the last status: the one that says so, or the one at the ceiling or that could not be read."""
+        total = state.get("total")
+        ceiling = min(TYPING_MAX_S, total * TYPING_S_PER_CHAR + TYPING_MARGIN_S) if total else TYPING_MAX_S
+        started = time.monotonic()
+        self.on_wait(f"typing into {state.get('selector')}: waiting for the browser, at most {ceiling:.0f}s")
+        while True:
+            status = await self.session.call_tool("browser_status", self._which(arguments))
+            now = _typing(status)
+            ended = now is not None and now.get("state") != "typing"
+            if ended or now is None or time.monotonic() - started >= ceiling:
+                break
+            await asyncio.sleep(TYPING_POLL_S)
+        self.on_wait(f"typing: {'ended' if ended else 'status unreadable' if now is None else 'not ended at the ceiling'} after {time.monotonic() - started:.0f}s")
+        return ended, status
+
+    @staticmethod
+    def _outcome(state: dict[str, Any] | None) -> str:
+        """What the model is told once the typing has ended, from the server's numbers only."""
+        state = state or {}
+        if state.get("state") == "idle":
+            return "The browser is no longer typing."
+        into = f"into {state['selector']} " if state.get("selector") else ""
+        if state.get("state") == "stopped":
+            return f"The typing {into}stopped before it finished: read the field to see what it holds."
+        if state.get("kept") is None or state.get("total") is None:
+            return f"The browser has finished typing {into}but could not read the field back."
+        return f"The browser has finished typing {into}: {state['kept']} of {state['total']} characters are in the field."
+
+
 class _Traced:
     """The browser with every call written to a file: what a dry run is for, to see what the model did on a site."""
 
     def __init__(self, session: Browser, path: Path, secrets: tuple[str, ...]) -> None:
         self.session, self.path, self.secrets = session, path, tuple(secret for secret in secrets if secret)
         self.started = time.monotonic()
+        if isinstance(session, _Patient):
+            session.on_wait = self.note
 
     def _hide(self, text: str) -> str:
         for secret in self.secrets:
@@ -699,7 +786,7 @@ async def run_on_page(
         traced.note(f"== finish_form: {json.dumps(asdict(report), ensure_ascii=False)[:500]}")
     if report.status != "ready" or not report.submit_selector:
         reason = "other" if report.blocked_by in ("", "none") else report.blocked_by
-        return Outcome("blocked", report.summary, made_account=report.made_account, reason=reason, steps=report.steps)
+        return Outcome("blocked", report.summary, made_account=report.made_account, reason=reason, steps=report.steps, stuck=report.stuck)
     if trial:
         # A trial of the flow: the form is filled and the send control named, and nothing leaves for the employer.
         url, screenshot = await _where(session, shot)
@@ -711,8 +798,9 @@ async def run_on_page(
         # Nothing was sent, and the page says which fields it wants: the model gets one more turn on the form, then one more try.
         refusal = (
             f"{brief}\n\nYou filled this form and clicked send, but the page's own validation refused it: {sent.invalid}. Fix those "
-            "fields, then call finish_form again. A field that would need a fact about the candidate that the CV and the answers do "
-            "not give ends the form as blocked, with that field named."
+            "fields, then call finish_form again. A field that asks for an identifying number, code or street address, a third person's "
+            "details, or a qualification, licence, clearance or past employer that the CV and the answers do not give ends the form "
+            "as blocked, with that field named; any other field is worked out."
         )
         again = await fill_form(session, tools, client, model, refusal, guidance, page_rules)
         report = replace(again, steps=report.steps + again.steps, made_account=report.made_account or again.made_account)
@@ -720,7 +808,7 @@ async def run_on_page(
             traced.note(f"== finish_form again: {json.dumps(asdict(report), ensure_ascii=False)[:500]}")
         if report.status != "ready" or not report.submit_selector:
             reason = "other" if report.blocked_by in ("", "none") else report.blocked_by
-            return replace(sent, status="blocked", summary=report.summary, reason=reason, made_account=report.made_account, steps=report.steps, invalid="")
+            return replace(sent, status="blocked", summary=report.summary, reason=reason, made_account=report.made_account, steps=report.steps, invalid="", stuck=report.stuck)
         sent = await submit_and_verify(session, client, model, report.submit_selector, report.summary, guidance, shot)
     return replace(sent, made_account=report.made_account, steps=report.steps, invalid="")
 
@@ -780,6 +868,15 @@ class BrowserDidNotOpen(RuntimeError):
         self.reason = reason
 
 
+def server_cause(result: Any) -> str:
+    """The cause the browser's server names when `browser_open` fails, as a structured field and not in its sentences (a
+    separate change in the server is adding it: `structuredContent["cause"]`); one of readiness.CAUSES, so that it is told and
+    counted as the same cause found before the browser was tried. Empty until the server gives one, and for any name not known
+    here. The server's words are never matched."""
+    structured = getattr(result, "structuredContent", None)
+    return cause_named(structured.get("cause")) if isinstance(structured, dict) else ""
+
+
 async def _open_browser(session: Browser, profile: Path) -> None:
     # While the engine downloads, the server answers with its progress instead of a browser. Its words are its own to
     # change: the browser is ready when it can go to a page, and an action on one that is not open is an error.
@@ -788,7 +885,7 @@ async def _open_browser(session: Browser, profile: Path) -> None:
     while True:
         result = await session.call_tool("browser_open", {"profile": str(profile)})
         if result.isError:
-            raise BrowserDidNotOpen(BROWSER_DID_NOT_OPEN, f"the browser did not open: {tool_text(result)}")
+            raise BrowserDidNotOpen(server_cause(result) or BROWSER_DID_NOT_OPEN, f"the browser did not open: {tool_text(result)}")
         ready = await session.call_tool("browser_navigate", {"url": "about:blank"})
         if not ready.isError:
             if told := NOTE.get():
@@ -815,7 +912,7 @@ def server_parameters(upload_dir: Path, home: Path) -> StdioServerParameters:
 
 
 @asynccontextmanager
-async def _server(upload_dir: Path, home: Path) -> AsyncIterator[tuple[ClientSession, str]]:
+async def _server(upload_dir: Path, home: Path) -> AsyncIterator[tuple[Browser, str]]:
     """The browser server, started: a session on it, and the instructions it gives about driving a page."""
     home.mkdir(parents=True, exist_ok=True)
     try:
@@ -823,7 +920,7 @@ async def _server(upload_dir: Path, home: Path) -> AsyncIterator[tuple[ClientSes
         with (home / "server.log").open("a", encoding="utf-8") as server_log:
             async with stdio_client(server_parameters(upload_dir, home), errlog=server_log) as (read, write), ClientSession(read, write) as session:
                 started = await session.initialize()
-                yield session, started.instructions or ""
+                yield _Patient(session), started.instructions or ""
     except ExceptionGroup as group:
         # The client's task groups wrap whatever happens inside them, and the caller must see a refused key as itself.
         error: BaseException = group
@@ -845,8 +942,10 @@ async def apply_to_job(
     account: tuple[str, str] | None = None,
 ) -> Outcome:
     """Open the browser on the person's profile, fill the job's form and send it: the person's selection and Enter came before."""
-    if (missing := missing_for_the_browser()) is not None:
-        return Outcome("blocked", missing[1], reason=missing[0])
+    # Without the profile: the application before this one closed the browser a moment ago, and its lock may not be gone yet. The
+    # profile is the browser server's to judge when it opens, and a refusal comes back as its cause (server_cause).
+    if blockers := browser_blockers():
+        return Outcome("blocked", blockers[0].words, reason=blockers[0].name)
     shot = data_dir / "proofs" / f"{safe_name(job.id)}.png"
     async with _server(cv_file.parent, data_dir / "browser") as (session, page_rules):
         listed = await session.list_tools()

@@ -43,11 +43,11 @@ Start with what the model will see. Say whether the form is on the same page as 
 
 The last paragraph starts with `After sending:`. It says how the site shows that the application was received, which e-mail usually follows, and the rule that decides it:
 
-> After sending: read the page: if the form is still there, the application was not received.
+> After sending: read the page: the form still on the page with no error on it is not a confirmation but unknown, as a send can take seconds to leave it; only a validation error or a failure message means rejected.
 
 No code reads this paragraph; the model does. Say what the confirmation looks like for this site, and say that the form still being on the page means nothing was received. Do not rely on one exact phrase, because the wording is set per job board.
 
-The model reports one of two results when it finishes a form: `ready`, every required field filled, or `blocked`. Status `ready` needs the send control's selector, so always name that control. The rules every form gets already cover a captcha puzzle, a login wall, a closed posting and a required fact about the candidate that the CV does not give, so say `blocked` only for what is this site's own.
+The model reports one of two results when it finishes a form: `ready`, every required field filled, or `blocked`. Status `ready` needs the send control's selector, so always name that control. The rules every form gets already cover a captcha puzzle, a sign-in page that cannot be passed by signing in or making the account, a closed posting and a required fact about the candidate that the CV does not give, so say `blocked` only for what is this site's own.
 
 ## When the model is stuck
 
@@ -80,7 +80,7 @@ Two things are not road but boundary, and they stay. What the model must not do,
 
 - A form has no limit on steps, and every step costs. A shortcut that saves steps is worth a sentence, with its cost: "seen on a real form, 40 steps lost".
 - A form may reach a mailbox twice. The third arrival ends it. Do not promise the model more looks than that.
-- Every form already gets these rules, so do not write them again: never sign in or register through Google, LinkedIn or another service; stay on the form's own site and the mailbox; a closed posting is reported, not hunted elsewhere; a fact about the candidate that neither the CV nor the answers give is never written, and a required field asking for one ends the form.
+- Every form already gets these rules, so do not write them again: never sign in or register through Google, LinkedIn or another service; stay on the form's own site and the mailbox; a closed posting is reported, not hunted elsewhere; a missing answer is worked out from the CV and the answers, except an identifying number, code or street address, a third person's details, and a qualification or past employer the candidate does not claim, which end the form when required.
 - The plugins with `when: always`, `menus.md`, `gmail.md` and `outlook.md`, are added to every form. A site plugin that contradicts them leaves the model with two answers.
 
 ## A real example
@@ -105,7 +105,7 @@ Some forms show a captcha when sending, from an hCaptcha widget with no size tha
 
 The submit control is `#btn-submit`, "Submit application".
 
-After sending: the "Success!" shown after the CV upload is the upload, not the send, so read the page after submitting. After a send the address moves to one ending in `/thanks` and says "Application submitted!". It can take more than a few seconds to appear. If the form is still on the page, the application was not received.
+After sending: the "Success!" shown after the CV upload is the upload, not the send, so read the page after submitting. After a send the address moves to one ending in `/thanks` and says "Application submitted!". It can take more than a few seconds to appear. The form still on the page with no error on it is not a confirmation but unknown, as a send can take seconds to leave it; only a validation error or a failure message means rejected.
 ```
 
 ## Try a plugin without touching the repository

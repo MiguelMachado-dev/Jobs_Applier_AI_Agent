@@ -12,8 +12,10 @@ from typing import Any
 
 import anyio
 import pytest
+from mcp.types import CallToolResult, TextContent
 
 from aihawk import apply as apply_module
+from aihawk import readiness
 from aihawk.apply import (
     LOOP_STOP,
     PAGE_CHARS,
@@ -23,11 +25,12 @@ from aihawk.apply import (
     apply_to_job,
     fill_form,
     instructions,
+    judge_model,
     run_on_page,
     server_parameters,
     sign_in,
 )
-from aihawk.config import DRY_RUN_ENV
+from aihawk.config import DEFAULT_BASE_URL, DEFAULT_MODEL, DRY_RUN_ENV
 from aihawk.database import Job
 from fakes import ScriptedBrowser, ScriptedModel, tool_call
 
@@ -188,6 +191,18 @@ def test_the_servers_way_of_driving_a_page_comes_after_the_rules_and_before_the_
     assert text.index(SYSTEM) < text.index("Try selectors first.") < text.index("About a site.")
 
 
+def test_the_rules_stop_for_three_missing_answers_only_and_work_out_the_usual_ones() -> None:
+    rules = " ".join(SYSTEM.split())
+    blocking = rules[rules.index("Only three things are never guessed"):rules.index("Tick the boxes")]
+    for named in ("An identifying number, code or street address", "tax code", "passport", "a third person's details", "a reference's name",
+                  "a qualification, licence, clearance or past employer they do not claim", "else no, and stops nothing"):
+        assert named in blocking
+    worked_out = rules[rules.index("Where they say nothing"):rules.index("Only three things")]
+    for usual in ("a salary", "notice", "start", "relocating", "how they heard of the job", "cover letter", "prefer not to say", "postal code"):
+        assert usual in worked_out
+    assert "Employers, titles, dates and degrees come from the CV as written" in rules
+
+
 def test_the_same_call_with_the_same_answer_is_warned_then_stopped_and_nothing_is_sent() -> None:
     browser = ScriptedBrowser()
     model = ScriptedModel(*[[tool_call("browser_press_key", key="End")] for _ in range(LOOP_STOP)])
@@ -218,6 +233,8 @@ def test_a_model_that_only_talks_is_stopped() -> None:
     model = ScriptedModel("thinking", "still thinking", "nearly")
     report = asyncio.run(fill_form(ScriptedBrowser(), [], model, "m", "brief"))  # type: ignore[arg-type]
     assert report.status == "blocked" and "without using the tools" in report.summary
+    # Where it stopped goes to the makers as for the other stops: idle, at turn 0, with no call made.
+    assert report.blocked_by == "stuck" and report.stuck == {"by": "idle", "turn": 0, "calls": {}}
 
 
 def test_waiting_for_a_code_that_never_comes_ends_at_the_fifth_look_with_nothing_new() -> None:
@@ -237,6 +254,88 @@ def test_a_loop_no_fingerprint_sees_is_stopped_when_a_model_is_sure_of_it(monkey
     report = asyncio.run(fill_form(_MovingList(), [], model, "m", "brief"))  # type: ignore[arg-type]
     assert (report.summary == "Stopped going round in circles: uploads the CV and fills the fields again") is stopped
     assert (report.summary == "went on") is not stopped
+
+
+WEAK = "qwen2.5-coder-14b-instruct"
+
+
+@pytest.mark.parametrize(
+    ("base_url", "judge"),
+    [
+        (DEFAULT_BASE_URL, DEFAULT_MODEL),
+        (DEFAULT_BASE_URL + "/", DEFAULT_MODEL),
+        ("https://openrouter.ai/api/v1", WEAK),
+        ("http://localhost:11434/v1", WEAK),
+        ("", WEAK),
+    ],
+)
+def test_the_judge_is_the_default_model_on_orcarouter_and_the_persons_model_anywhere_else(base_url: str, judge: str) -> None:
+    assert judge_model(base_url, WEAK) == judge
+
+
+def _judged_run(base_url: str | None) -> ScriptedModel:
+    """A run that reaches the loop check, whose client is at `base_url` (none: a client that says nothing of where it is)."""
+    verdict = json.dumps({"stuck": False, "confidence": 0.1, "reason": "progress"})
+    steps = [[tool_call("browser_press_key", key="ArrowDown")], [tool_call("browser_press_key", key="ArrowDown")], verdict]
+    model = ScriptedModel(*steps, [tool_call("finish_form", status="blocked", summary="went on", submit_selector="")])
+    if base_url is not None:
+        model.base_url = base_url  # type: ignore[attr-defined]
+    asyncio.run(fill_form(_MovingList(), [], model, WEAK, "brief"))  # type: ignore[arg-type]
+    return model
+
+
+def test_the_loop_check_asks_the_default_model_when_the_client_is_on_orcarouter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(apply_module, "LOOP_CHECK_AFTER", 2)
+    model = _judged_run(DEFAULT_BASE_URL + "/")
+    # The turns that fill the form use the person's model; only the check is asked of the default one.
+    assert [request["model"] for request in model.requests] == [WEAK, WEAK, DEFAULT_MODEL, WEAK]
+
+
+@pytest.mark.parametrize("base_url", ["https://example.test/v1", None])
+def test_the_loop_check_asks_the_persons_model_when_the_client_is_elsewhere(monkeypatch: pytest.MonkeyPatch, base_url: str | None) -> None:
+    monkeypatch.setattr(apply_module, "LOOP_CHECK_AFTER", 2)
+    assert {request["model"] for request in _judged_run(base_url).requests} == {WEAK}
+
+
+def test_a_run_stopped_for_the_exact_repeat_says_so_with_the_tool_names_and_nothing_of_their_arguments() -> None:
+    email = "ada.rossi@example.test"
+    steps = [[tool_call("browser_fill", selector="#email", value=email)] for _ in range(LOOP_STOP)]
+    report = asyncio.run(fill_form(ScriptedBrowser(), [], ScriptedModel(*steps), "m", "brief"))  # type: ignore[arg-type]
+    assert report.blocked_by == apply_module.STUCK
+    assert report.stuck == {"by": "repeat", "turn": LOOP_STOP, "calls": {"browser_fill": LOOP_STOP}}
+    assert email not in json.dumps(report.stuck)
+
+
+def test_a_run_stopped_by_the_judge_says_so_with_the_count_of_each_tool_in_its_last_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(apply_module, "LOOP_CHECK_AFTER", 4)
+    monkeypatch.setattr(apply_module, "LOOP_CHECK_CALLS", 3)
+    email = "ada.rossi@example.test"
+    verdict = json.dumps({"stuck": True, "confidence": 0.95, "reason": "fills the same fields again"})
+    steps = [
+        [tool_call("browser_press_key", key="ArrowDown")],
+        [tool_call("browser_click", selector="#a")],
+        [tool_call("browser_fill", selector="#email", value=email)],
+        # A name a model made up is counted as "other": it could hold anything.
+        [tool_call(f"fill {email}", value=email)],
+        verdict,
+    ]
+    report = asyncio.run(fill_form(_MovingList(), [], ScriptedModel(*steps), "m", "brief"))  # type: ignore[arg-type]
+    assert report.blocked_by == apply_module.STUCK
+    # Only the last three calls are counted: the key press before them is not.
+    assert report.stuck == {"by": "judge", "turn": 4, "calls": {"browser_click": 1, "browser_fill": 1, "other": 1}}
+    assert email not in json.dumps(report.stuck)
+
+
+def test_a_form_that_ends_without_going_round_in_circles_carries_no_stuck_note(tmp_path: Path) -> None:
+    outcome = run(ScriptedModel(ready(), VERIFIED), ScriptedBrowser({"#send": SUBMIT}), tmp_path / "proof.png")
+    assert outcome.status == "submitted" and outcome.stuck is None
+
+
+def test_a_stuck_run_reaches_the_outcome(tmp_path: Path) -> None:
+    steps = [[tool_call("browser_press_key", key="End")] for _ in range(LOOP_STOP)]
+    outcome = run(ScriptedModel(*steps), ScriptedBrowser(), tmp_path / "proof.png")
+    assert outcome.status == "blocked" and outcome.reason == apply_module.STUCK
+    assert outcome.stuck == {"by": "repeat", "turn": LOOP_STOP, "calls": {"browser_press_key": LOOP_STOP}}
 
 
 class SignedOutMailbox(ScriptedBrowser):
@@ -827,10 +926,9 @@ def test_a_browser_that_is_never_ready_is_named_too(monkeypatch: pytest.MonkeyPa
     assert apply_module.why_not_sent("browser_not_ready") == "the browser took too long to start"
 
 
-def test_on_linux_with_no_desktop_the_browser_is_not_tried_and_the_person_is_told(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(apply_module, "PLATFORM", "linux")
+def test_a_computer_the_browser_cannot_open_on_is_not_tried_and_the_application_carries_the_cause_name(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(readiness, "PLATFORM", "linux")
     monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
 
     @asynccontextmanager
     async def never(upload_dir: Path, home: Path) -> AsyncIterator[Any]:
@@ -840,47 +938,51 @@ def test_on_linux_with_no_desktop_the_browser_is_not_tried_and_the_person_is_tol
     monkeypatch.setattr(apply_module, "_server", never)
     outcome = asyncio.run(apply_to_job(ScriptedModel(), "m", JOB, "cv", "answers", tmp_path / "cv.pdf", tmp_path, tmp_path / "profile"))
     assert outcome.status == "blocked" and outcome.reason == "no_display"
-    assert outcome.summary == "The browser needs a desktop: run AIHawk on a computer with a screen."
+    assert outcome.summary == readiness.INSTRUCTIONS["no_display"]
     assert apply_module.why_not_sent("no_display") == "the browser needs a desktop"
 
 
-def test_on_linux_without_the_gtk_library_the_person_is_told_the_packages_for_debian_and_ubuntu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(apply_module, "PLATFORM", "linux")
+def test_two_applications_in_a_row_are_not_blocked_by_the_lock_the_first_ones_browser_has_not_yet_let_go(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(readiness, "PLATFORM", "linux")
     monkeypatch.setenv("DISPLAY", ":0")
-    monkeypatch.setattr(apply_module.ctypes.util, "find_library", lambda name: None)
-    reason, words = apply_module.missing_for_the_browser() or ("", "")
-    assert reason == "browser_libraries"
-    # One line that works on both: the names with t64 of Ubuntu 24.04 first, the names before it after.
-    assert words == (
-        "The browser needs a few system packages. On Debian or Ubuntu: sudo apt-get install -y libgtk-3-0t64 libasound2t64 libx11-xcb1 libdbus-glib-1-2"
-        " || sudo apt-get install -y libgtk-3-0 libasound2 libx11-xcb1 libdbus-glib-1-2"
-    )
-    assert apply_module.why_not_sent("browser_libraries") == "the browser needs a few system packages"
-    monkeypatch.setattr(apply_module.ctypes.util, "find_library", lambda name: "libgtk-3.so.0")
-    assert apply_module.missing_for_the_browser() is None
-    monkeypatch.setenv("DISPLAY", "")
-    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
-    assert apply_module.missing_for_the_browser() is None
+    monkeypatch.setattr(readiness.ctypes.util, "find_library", lambda name: "lib.so")
+    monkeypatch.setattr(readiness, "profile_is_held", lambda profile: True)
+    reached = []
+
+    @asynccontextmanager
+    async def server(upload_dir: Path, home: Path) -> AsyncIterator[Any]:
+        reached.append(1)
+        raise RuntimeError("the server was reached")
+        yield
+
+    monkeypatch.setattr(apply_module, "_server", server)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="the server was reached"):
+            asyncio.run(apply_to_job(ScriptedModel(), "m", JOB, "cv", "answers", tmp_path / "cv.pdf", tmp_path, tmp_path / "profile"))
+    assert len(reached) == 2
 
 
-def test_on_a_mac_or_a_linux_of_another_kind_the_browser_has_no_version_and_the_person_is_told(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(apply_module, "PLATFORM", "darwin")
-    reason, words = apply_module.missing_for_the_browser() or ("", "")
-    assert reason == "no_browser_here" and words.startswith("On a Mac AIHawk finds and scores jobs, but cannot send applications yet")
-    assert apply_module.why_not_sent("no_browser_here") == "the browser has no version for this computer"
-    monkeypatch.setattr(apply_module, "PLATFORM", "linux")
-    monkeypatch.setattr(apply_module, "MACHINE", "aarch64")
-    assert (apply_module.missing_for_the_browser() or ("", ""))[0] == "no_browser_here"
-    monkeypatch.setattr(apply_module, "MACHINE", "x86_64")
-    monkeypatch.setenv("DISPLAY", ":0")
-    monkeypatch.setattr(apply_module.ctypes.util, "find_library", lambda name: "libgtk-3.so.0")
-    assert apply_module.missing_for_the_browser() is None
+@pytest.mark.parametrize("cause", readiness.CAUSES)
+def test_every_cause_has_its_words_in_the_list_of_why_not_sent(cause: str) -> None:
+    assert apply_module.why_not_sent(cause) == readiness.WHY_NOT_SENT[cause] != ""
 
 
-def test_on_windows_nothing_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(apply_module, "PLATFORM", "win32")
-    monkeypatch.delenv("DISPLAY", raising=False)
-    assert apply_module.missing_for_the_browser() is None
+def test_a_cause_the_browser_server_names_in_its_structured_answer_is_the_reason_and_its_sentences_are_never_read() -> None:
+    def failed(**fields: Any) -> Any:
+        return SimpleNamespace(isError=True, content=[SimpleNamespace(text="no_display: it said so")], **fields)
+
+    assert apply_module.server_cause(failed(structuredContent={"cause": "profile_locked"})) == "profile_locked"
+    assert apply_module.server_cause(failed(structuredContent={"cause": "a cause nobody here knows"})) == ""
+    assert apply_module.server_cause(failed(structuredContent=None)) == ""
+    assert apply_module.server_cause(failed()) == "", "its sentence names a cause and is still not read"
+
+    class Server:
+        async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+            return failed(structuredContent={"cause": "sandbox_blocked"})
+
+    with pytest.raises(apply_module.BrowserDidNotOpen) as raised:
+        asyncio.run(apply_module._open_browser(Server(), Path("profile")))  # type: ignore[arg-type]
+    assert raised.value.reason == "sandbox_blocked"
 
 
 class Readings(ScriptedBrowser):
@@ -1040,3 +1142,128 @@ def test_a_page_that_moved_on_is_never_taken_for_a_refusal_and_never_sent_again(
     browser.call_tool = moves  # type: ignore[method-assign]
     outcome = run(ScriptedModel(ready(), UNCHANGED), browser, tmp_path / "proof.png")
     assert outcome.status == "unconfirmed" and browser.clicks() == ["#send"]
+
+
+def served(text: str, typing: dict[str, Any] | None = None, error: bool = False) -> Any:
+    """An answer of the browser server: its sentence, and its typing as structured content when it gives one."""
+    state = None if typing is None else {"typing": {"state": "idle", "selector": None, "done": None, "total": None, "kept": None, **typing}}
+    return CallToolResult(content=[TextContent(type="text", text=text)], structuredContent=state, isError=error)
+
+
+class Server:
+    """A browser server that answers each tool with the next of its scripted answers (the last one stays)."""
+
+    def __init__(self, **scripts: list[Any]) -> None:
+        self.scripts = scripts
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        self.calls.append((name, arguments or {}))
+        script = self.scripts[name]
+        return script.pop(0) if len(script) > 1 else script[0]
+
+    def named(self, name: str) -> int:
+        return sum(call == name for call, _ in self.calls)
+
+
+TYPING = {"state": "typing", "selector": "#cover", "total": 2000}
+TYPED = {"state": "finished", "selector": "#cover", "done": 2000, "total": 2000, "kept": 1990}
+
+
+@pytest.fixture
+def no_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(apply_module, "TYPING_POLL_S", 0)
+
+
+def fill_with(server: Server, *steps: list[Any]) -> Snapshots:
+    model = Snapshots(*steps, ready())
+    asyncio.run(fill_form(apply_module._Patient(server), [], model, "m", "the brief"))  # type: ignore[arg-type]
+    return model
+
+
+@pytest.mark.usefixtures("no_pause")
+def test_a_typing_that_outlives_the_call_is_waited_for_and_the_model_hears_once_that_it_ended() -> None:
+    server = Server(
+        browser_type=[served("still typing into #cover", TYPING)],
+        browser_status=[served("typing", {**TYPING, "done": 10}), served("typing", {**TYPING, "done": 900}), served("finished", TYPED)],
+    )
+    model = fill_with(server, [tool_call("browser_type", selector="#cover", text="x" * 2000)])
+    assert server.named("browser_type") == 1 and server.named("browser_status") == 3
+    answers = tool_answers(model.seen[-1])
+    assert len(answers) == 1 and "finished typing into #cover" in answers[0] and "1990 of 2000 characters" in answers[0]
+    assert len(model.seen) == 2  # the model was asked twice: before the call, and after its one answer
+
+
+@pytest.mark.usefixtures("no_pause")
+def test_an_action_refused_while_typing_waits_for_the_end_and_is_asked_again_once() -> None:
+    refusal = served("the browser is still typing into #cover", error=True)
+    server = Server(
+        browser_click=[refusal, served("clicked #next")],
+        browser_status=[served("typing", TYPING), served("typing", TYPING), served("finished", TYPED)],
+    )
+    model = fill_with(server, [tool_call("browser_click", selector="#next")])
+    assert server.named("browser_click") == 2
+    answers = tool_answers(model.seen[-1])
+    assert len(answers) == 1 and "1990 of 2000" in answers[0] and "clicked #next" in answers[0]
+
+
+@pytest.mark.usefixtures("no_pause")
+def test_a_refusal_that_still_stands_after_the_wait_is_not_asked_a_third_time() -> None:
+    refusal = served("the browser is still typing into #cover", TYPING, error=True)
+    server = Server(browser_type=[refusal], browser_status=[served("finished", TYPED)])
+    result = asyncio.run(apply_module._Patient(server).call_tool("browser_type", {"selector": "#a", "text": "b"}))  # type: ignore[arg-type]
+    assert result.isError and server.named("browser_type") == 2
+
+
+def test_the_wait_ends_at_its_ceiling_with_the_servers_last_status_as_it_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(apply_module, "TYPING_POLL_S", 0)
+    monkeypatch.setattr(apply_module, "TYPING_MAX_S", 0.05)
+    last = served("typing on", {**TYPING, "done": 3})
+    server = Server(browser_type=[served("still typing", TYPING)], browser_status=[last])
+    result = asyncio.run(apply_module._Patient(server).call_tool("browser_type", {"selector": "#cover", "text": "x"}))  # type: ignore[arg-type]
+    assert result is last and server.named("browser_status") > 1
+
+
+def test_the_ceiling_is_the_characters_at_a_slow_pace_and_a_margin_and_never_more_than_the_cap() -> None:
+    patient = apply_module._Patient(Server(browser_status=[served("done", TYPED)]))  # type: ignore[arg-type]
+    told: list[str] = []
+    patient.on_wait = told.append
+    asyncio.run(patient._until_ended({**TYPING, "total": 100}, None))
+    asyncio.run(patient._until_ended({**TYPING, "total": 5000}, None))
+    assert "at most 110s" in told[0] and f"at most {apply_module.TYPING_MAX_S:.0f}s" in told[2]
+
+
+@pytest.mark.usefixtures("no_pause")
+def test_a_typing_that_stopped_is_said_so_with_no_number_invented() -> None:
+    stopped = served("stopped", {**TYPING, "state": "stopped"})
+    server = Server(browser_type=[served("still typing", TYPING)], browser_status=[stopped])
+    result = asyncio.run(apply_module._Patient(server).call_tool("browser_type", {"selector": "#cover", "text": "x"}))  # type: ignore[arg-type]
+    assert "stopped before it finished" in result.content[0].text and "of 2000" not in result.content[0].text
+
+
+def test_a_type_that_finished_within_the_call_and_other_errors_pass_through_untouched() -> None:
+    quick = served("all 5 characters are in", {"state": "idle"})
+    broken = served("no such selector", error=True)
+    server = Server(browser_type=[quick], browser_click=[broken], browser_status=[served("ok", {"state": "idle"})])
+    patient = apply_module._Patient(server)  # type: ignore[arg-type]
+    assert asyncio.run(patient.call_tool("browser_type", {"selector": "#a", "text": "hello"})) is quick
+    assert asyncio.run(patient.call_tool("browser_click", {"selector": "#b"})) is broken
+    assert server.named("browser_type") == 1 and server.named("browser_click") == 1
+
+
+def test_a_server_that_gives_no_typing_state_is_left_alone() -> None:
+    plain = SimpleNamespace(isError=False, content=[SimpleNamespace(text="still typing into #x")])
+    server = Server(browser_type=[plain])
+    assert asyncio.run(apply_module._Patient(server).call_tool("browser_type", {}))  is plain  # type: ignore[arg-type]
+    assert server.named("browser_status") == 0
+
+
+@pytest.mark.usefixtures("no_pause")
+def test_the_trace_says_the_wait_in_two_lines_and_not_every_poll(tmp_path: Path) -> None:
+    server = Server(browser_type=[served("still typing", TYPING)], browser_status=[served("t", TYPING), served("t", TYPING), served("f", TYPED)])
+    traced = apply_module._Traced(apply_module._Patient(server), tmp_path / "trace.log", ())  # type: ignore[arg-type]
+    asyncio.run(traced.call_tool("browser_type", {"selector": "#cover", "text": "x"}))
+    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
+    assert server.named("browser_status") == 3
+    assert [line for line in lines if "browser_status" in line] == []
+    assert len([line for line in lines if "typing" in line and "-> " not in line and "<- " not in line]) == 2

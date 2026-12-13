@@ -6,7 +6,6 @@ import asyncio
 import shutil
 import subprocess
 import sys
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -17,16 +16,15 @@ from aihawk import errors
 from aihawk.apply import MAILBOXES, NOTE, BrowserDidNotOpen, Outcome, apply_to_job, signed_in, site_of
 from aihawk.apply import sign_in as sign_in_browser
 from aihawk.config import DEFAULT_BASE_URL, KEY_ENV, Config, ConfigError, load_config
-from aihawk.database import load_manifest, search
+from aihawk.database import Job, load_manifest, search
 from aihawk.library import Library
-from aihawk.liveness import posting_is_closed
-from aihawk.llm import ACCOUNT_CAUSES, SPEND, Mark, cause, make_client, no_credit, not_answering, refused
+from aihawk.liveness import posting_is_closed, vendor_of
+from aihawk.llm import ACCOUNT_CAUSES, OpenAIClient, application_cost, cause, make_client, no_credit, not_answering, refused
 from aihawk.plugins import Plugin, always_plugins, load_plugins, plugin_for
 from aihawk.profile import CV_NAME_FILE, ensure_account_password, import_answers_file, install_resume, save_setting
 from aihawk.readiness import INSTRUCTIONS, browser_blockers
 from aihawk.scoring import NOT_JUDGED, NotAnswering, fits, question, score
 from aihawk.store import MAIL_PROVIDER, SUBMITTED, Store, Stored, write_applied
-from aihawk.telemetry import Telemetry, vendor_of
 
 # The model reads the next WIDE postings the search ranked best and scores each of them.
 WIDE = 200
@@ -45,7 +43,6 @@ class Session:
         self.config = load_config(workspace)
         self.plugins: tuple[Plugin, ...] = load_plugins(workspace)
         self.store = Store(self.config.store_file)
-        self.telemetry = Telemetry(self.config.data_dir)
         import_answers_file(self.config, self.store)
         ensure_account_password(self.store)
         self._client: AsyncOpenAI | None = None
@@ -134,7 +131,7 @@ class Session:
 
     def key_client(self, key: str) -> AsyncOpenAI:
         """A client for a key not yet kept, to try it: no retries, and no waiting long on a service that does not answer."""
-        return AsyncOpenAI(base_url=DEFAULT_BASE_URL, api_key=key, max_retries=0, timeout=15.0)
+        return OpenAIClient(base_url=DEFAULT_BASE_URL, api_key=key, max_retries=0, timeout=15.0)
 
     async def key_accepted(self, key: str) -> bool:
         """Whether the service takes this key: its list of models answers a key it does not know with 401 and nothing else is
@@ -211,9 +208,7 @@ class Session:
     async def find(self) -> int:
         """Bring the postings for this search, of those on this computer, into the store; how many are new."""
         jobs = await asyncio.to_thread(search, self.library, self.config.filters, self.config.max_age_days)
-        new = self.store.add_all(jobs)
-        self.telemetry.search(found=len(jobs), new=new)
-        return new
+        return self.store.add_all(jobs)
 
     async def read(self, log: Log) -> int:
         """The model reads the next WIDE postings the search ranked best and scores each one by how sure it is that the job is in
@@ -223,7 +218,6 @@ class Session:
         batch = self.store.with_status("new")[:WIDE]
         if not batch:
             return 0
-        started = time.monotonic()
         # From this computer, by the posting's address: a job kept from an earlier build has its text there too.
         texts = await asyncio.to_thread(self.library.descriptions, [item.job.url for item in batch])
         for item, text in zip(batch, texts, strict=True):
@@ -250,7 +244,6 @@ class Session:
             if isinstance(value, float):
                 self.store.set_score(job.id, score(value))
         answered = len(jobs) - len(failed) - sum(unjudged)
-        self.telemetry.scored(postings=len(jobs), answered=answered, seconds=round(time.monotonic() - started, 1), scoring_model=self.config.decision_model)
         if any(unjudged):
             raise NotAnswering
         return answered
@@ -295,42 +288,49 @@ class Session:
         """Fill and send one application, once. What the page said is kept with it, and applied.csv is written."""
         if item.status in SUBMITTED:
             raise ConfigError(f"{item.job.company}: already sent, and not sent twice")
-        # A plugin helps where there is one. Every posting is tried.
         plugin = plugin_for(item.job.url, self.plugins)
-        cv = self.config.cv.read_text(encoding="utf-8-sig")
         job = replace(item.job, apply_url=plugin.form_url(item.job.url) if plugin else item.job.url)
-        answers = self.store.answers_text()
         host = site_of(job.apply_url)
-        account = self.store.account(host)
-        guidance = _guidance(plugin, always_plugins(self.plugins))
-        started = time.monotonic()
         # One plain request first: a posting that has closed ends here in a second, with no browser and no AI call.
         if await self._is_closed(item):
             outcome = Outcome("blocked", CLOSED_WORDS, reason="closed")
-            self._keep(item, host, outcome)
-            self.store.set_cost(item.job.id, 0.0)
-            return self._ended(item, host, outcome, {}, started, plugin, log, account is not None)
-        # The gateway's price list, read once, so each call's cost can be counted.
-        await SPEND.load_prices(self.client)
-        mark = SPEND.mark()
+            cost = 0.0
+        else:
+            with application_cost() as spend:
+                outcome = await self._fill(job, host, plugin, note)
+            cost = spend.total
+        if outcome.made_account and (email := self.store.answers().get("email")):
+            # The account exists even if the site refused the rest of the form.
+            self.store.set_account(host, email)
+        self.store.set_status(item.job.id, outcome.status, outcome.summary, outcome.reason)
+        self.store.set_proof(item.job.id, outcome.proof)
+        self.store.set_cost(item.job.id, cost)
+        try:
+            write_applied(self.config.workspace / "applied.csv", self.store.sent())
+        except OSError:
+            log("applied.csv could not be saved. Close it if another program has it open.")
+        return outcome
+
+    async def _fill(self, job: Job, host: str, plugin: Plugin | None, note: Callable[[str], None] | None) -> Outcome:
+        cv = self.config.cv.read_text(encoding="utf-8-sig")
+        answers = self.store.answers_text()
+        account = self.store.account(host)
+        guidance = _guidance(plugin, always_plugins(self.plugins))
         told = NOTE.set(note)
-        # Counted before the wait for the engine, so that the engine is either already coming (waited for) or not started.
+        # Counted before the wait for the engine, so the background download cannot start a second time.
         self.browsers += 1
         try:
             await self.engine_coming(note)
             cv_file = self._own_cv()
-            outcome = await apply_to_job(
+            return await apply_to_job(
                 self.client, self.config.model, job, cv, answers, cv_file, self.config.data_dir, self.config.browser_profile, guidance, account)
         except Exception as error:
-            # One job's failure is reported and recorded; the next job still runs.
             if refused(error):
                 raise
-            outcome = Outcome("failed", _words_for(error), reason=_why_failed(error))
+            return Outcome("failed", _words_for(error), reason=_why_failed(error))
         finally:
             self.browsers -= 1
             NOTE.reset(told)
-        used = await self._record(item, host, outcome, mark)
-        return self._ended(item, host, outcome, used, started, plugin, log, account is not None)
 
     async def _is_closed(self, item: Stored) -> bool:
         """Whether the posting is clearly closed, by the address it was listed at and by the form's when that is on another
@@ -343,43 +343,6 @@ class Session:
                 return True
         return False
 
-    def _ended(
-        self, item: Stored, host: str, outcome: Outcome, used: dict[str, tuple[int, int, int]], started: float, plugin: Plugin | None, log: Log,
-        had_account: bool,
-    ) -> Outcome:
-        """What every application ends with, whether a browser was opened or not: how it went for AIHawk's makers, and the file for
-        the person."""
-        # How it went, for AIHawk's makers, with nothing about the person or the job: see telemetry.py. The tokens each
-        # model took in, gave out and read from the cache on this application, as the gateway counted them: no price, no currency.
-        # For a form blocked for missing_info, the kind of field that stopped it, from a fixed list. For one blocked at login, whether
-        # the store had an account for the host before the try (`had_account`, read by apply before it began, not after).
-        self.telemetry.application(
-            outcome.status, outcome.reason, outcome.steps, round(time.monotonic() - started, 1), plugin.name if plugin else None, host,
-            self.config.model, self.config.decision_model, used, outcome.stuck, outcome.missing, had_account,
-        )
-        # The file for the person outside the app. One that another program holds open must not stop the next send.
-        try:
-            write_applied(self.config.workspace / "applied.csv", self.store.sent())
-        except OSError:
-            log("applied.csv could not be saved. Close it if another program has it open.")
-        return outcome
-
-    async def _record(self, item: Stored, host: str, outcome: Outcome, mark: Mark) -> dict[str, tuple[int, int, int]]:
-        """What came of the application, kept with the job: its account, status, proof and cost. The tokens each model used."""
-        self._keep(item, host, outcome)
-        await SPEND.settle(self.client)
-        cost, used = SPEND.since(mark)
-        self.store.set_cost(item.job.id, cost)
-        return used
-
-    def _keep(self, item: Stored, host: str, outcome: Outcome) -> None:
-        """What came of the application, kept with the job: its account, status and proof."""
-        if outcome.made_account and (email := self.store.answers().get("email")):
-            # Written whatever the form did: the account exists on that site either way, and the next form there signs in.
-            self.store.set_account(host, email)
-        self.store.set_status(item.job.id, outcome.status, outcome.summary, outcome.reason)
-        self.store.set_proof(item.job.id, outcome.proof)
-
 
 def _words_for(error: Exception) -> str:
     """What an application's failure says in plain words: the thing to do when the browser's server named its cause, else the
@@ -390,7 +353,7 @@ def _words_for(error: Exception) -> str:
 
 
 def _why_failed(error: Exception) -> str:
-    """Why an application ended in an error, in one word for the list and for telemetry: the account's cause when the AI service
+    """Why an application ended in an error, in one word for the list: the account's cause when the AI service
     refused for it, the name the browser's failure carries, else the error's class. Never the error's text."""
     if no_credit(error):
         return "no_credit"

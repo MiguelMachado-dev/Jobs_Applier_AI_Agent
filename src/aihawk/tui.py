@@ -23,7 +23,7 @@ from aihawk.apply import MAILBOXES, Outcome, mail_provider, why_not_sent
 from aihawk.config import KEY_ENV, KEY_URL, ConfigError
 from aihawk.database import DatabaseError
 from aihawk.library import LibraryError, Stopped
-from aihawk.llm import account_problem, error_name, explain, not_answering, refused
+from aihawk.llm import account_problem, explain, not_answering, refused
 from aihawk.readiness import browser_blockers
 from aihawk.scoring import NotAnswering
 from aihawk.screens import WIDE_ENOUGH, Choice, Confirm, JobDetails, Rows, Said, SendBatch, SentList, Settings, SignIn, StopSending, TextPrompt, clipped
@@ -160,8 +160,8 @@ class AIHawk(App[None]):
         super().__init__()
         self.session = Session(workspace)
         self.resume = resume
-        # The error of a resume that failed to be read, which the start has told already.
-        self.reported: Exception | None = None
+        # Only a rate limit from reading this resume should prompt a retry with the same file.
+        self.resume_error: Exception | None = None
         # The file of a resume that failed for the account or the service, not for the file: r asks for it again with its path in.
         self.remembered: Path | None = None
         self.selected: set[str] = set()
@@ -178,10 +178,9 @@ class AIHawk(App[None]):
         self.bytes: tuple[int, int] = (0, 0)
         self.speed: deque[tuple[float, int]] = deque()
         self.scoring = asyncio.Lock()
-        # Whether the person had to wait for the jobs, and was told they are all here; whether the first job was shown.
+        # Whether the person had to wait for the jobs, and was told they are all here.
         self.waited = False
         self.told_ready = False
-        self.first_job_shown = False
         # What the log says about scoring that did not go through, which the count of the download must not cover.
         self.stuck = ""
         self.signing_in = False
@@ -215,7 +214,6 @@ class AIHawk(App[None]):
         self.query_one(DataTable).focus()
         self.show_heading()
         self.show_key_needed(False)
-        self.session.telemetry.started()
         # Said before the person spends an evening choosing jobs they cannot apply to from here.
         self.browser_ready()
         self.start()
@@ -254,8 +252,6 @@ class AIHawk(App[None]):
         return True
 
     def on_unmount(self) -> None:
-        # Whether the person searched before closing, and where the start was: who leaves, and at which step.
-        self.session.telemetry.closed()
         self.session.close()
 
     # What the person sees.
@@ -318,10 +314,6 @@ class AIHawk(App[None]):
         for item in page:
             table.add_row(*self.row(item), key=item.job.id)
         self.show_count()
-        if page and not self.first_job_shown:
-            # The moment there is something to look at, for how long a person waits to see their first job.
-            self.first_job_shown = True
-            self.session.telemetry.step("first_jobs")
         ids = [item.job.id for item in page]
         if current in ids:
             table.move_cursor(row=ids.index(current))
@@ -350,8 +342,7 @@ class AIHawk(App[None]):
     async def start(self) -> None:
         # A new search is a new list: its pages are made again.
         self.pages, self.page, self.wanted, self.stuck = [], 0, None, ""
-        # An error told by an earlier start is not this one's.
-        self.reported = None
+        self.resume_error = None
         self.refresh_jobs()
         session = self.session
         try:
@@ -364,10 +355,7 @@ class AIHawk(App[None]):
             # (mail_for_code); with a mailbox connected whose sign-in lapsed, it asks at the first application that stops for it.
             if session.mail()[1] not in MAILBOXES and not self.mail_asked:
                 self.mail_asked = True
-                session.telemetry.step("mail_asked")
-                ready = await self.set_up_mail()
-                session.telemetry.step("mail_ready" if ready else "mail_later")
-                self.mail_left = not ready
+                self.mail_left = not await self.set_up_mail()
             # The jobs scored before, by an earlier search: the first pages, sorted as they are. While the jobs still come
             # there is the one page, the best so far, which each round of scoring makes again.
             scored = [item.job.id for item in session.store.all() if item.score is not None]
@@ -381,7 +369,6 @@ class AIHawk(App[None]):
             # something, and again after each chunk.
             self.bring_jobs()
             if not complete:
-                session.telemetry.step("jobs_downloading")
                 self.waited = True
                 self.show_progress()
             else:
@@ -391,11 +378,9 @@ class AIHawk(App[None]):
             await session.find()
             await self.score()
         except (ConfigError, DatabaseError) as error:
-            self.start_failed(error)
             self.say(f"{error}{self.resume_next()}")
         except Exception as error:  # noqa: BLE001  The screen stays up and says what went wrong, instead of a traceback over it.
-            self.start_failed(error)
-            if isinstance(error, RateLimitError) and error is self.reported and self.remembered and await self.free_plan_told():
+            if isinstance(error, RateLimitError) and error is self.resume_error and self.remembered and await self.free_plan_told():
                 # The same file, read again as r would after the person gave it: the start is made anew.
                 self.resume = self.remembered
                 self.start()
@@ -410,11 +395,7 @@ class AIHawk(App[None]):
         """Said when reading the resume was refused as too many requests, which the retries of the request did not clear: that is
         what an account with no credit, or on a low usage tier, gets. It stops, as before, and is not tried again by itself; Enter reads the
         resume again once the person has added credit, Esc leaves the line that says r does it."""
-        telemetry = self.session.telemetry
-        telemetry.step("free_plan_told")
-        again = await self.push_screen_wait(Confirm(FREE_PLAN_QUESTION, FREE_PLAN_HINT, link=KEY_URL))
-        telemetry.step("free_plan_retry" if again else "free_plan_later")
-        return again
+        return await self.push_screen_wait(Confirm(FREE_PLAN_QUESTION, FREE_PLAN_HINT, link=KEY_URL))
 
     def resume_next(self) -> str:
         """What to press when a start stopped for want of a resume: the file is given again with r, and when it is remembered
@@ -423,31 +404,21 @@ class AIHawk(App[None]):
             return f" {RESUME_REMEMBERED.capitalize()}"
         return " Press r and give the file again." if self.session.needs_resume() else ""
 
-    def start_failed(self, error: Exception) -> None:
-        """A start that ended in an error, told once: a resume that could not be read said so already, with its kind."""
-        if error is not self.reported:
-            self.session.telemetry.step("start_error", error=error_name(error))
-
     async def ask_key(self) -> bool:
         """The key asked for and kept; False when the person has none for now. A person with no key first chooses: the sign-up
         page, a key they have, or later. A key that was refused goes straight to the input, with its problem."""
-        telemetry = self.session.telemetry
-        telemetry.step("key_asked")
         if self.key_problem:
             choice = "have"
         else:
             choice = await self.push_screen_wait(Choice(KEY_CHOICE_QUESTION, KEY_CHOICE_BODY, KEY_CHOICES, KEY_CHOICE_HINT, KEY_CHOICE_ADDRESS))
             if choice == "open":
-                telemetry.step("key_page_opened")
                 webbrowser.open(KEY_URL)
         key = await self.take_key() if choice in ("open", "have") else None
         if not key:
-            telemetry.step("key_missing")
             self.waiting_for_key = True
             self.show_key_needed(True)
             return False
         self.session.save_key(key)
-        telemetry.step("key_saved")
         self.waiting_for_key = False
         self.show_key_needed(False)
         await self.check_credit(key)
@@ -467,20 +438,15 @@ class AIHawk(App[None]):
     async def check_credit(self, key: str) -> None:
         """A new account can have a key that works and no credit, and the first call, reading the resume, would be refused.
         Said before it: Enter looks again, Esc goes on without. Nothing is said when the service does not say."""
-        telemetry = self.session.telemetry
         if not await self.session.has_no_credit(key):
             return
-        telemetry.step("no_credit_asked")
         question = NO_CREDIT_QUESTION
         while await self.push_screen_wait(Confirm(question, NO_CREDIT_HINT, link=KEY_URL)):
             self.say("Looking for the credit…", again=True)
             if not await self.session.has_no_credit(key):
-                telemetry.step("credit_added")
                 self.say("The credit is there.", again=True)
                 return
-            telemetry.step("no_credit_checked")
             question = NO_CREDIT_AGAIN
-        telemetry.step("no_credit_skipped")
 
     async def take_key(self) -> str | None:
         """A key the person pasted and the service accepts, or None when they leave the question. A key it refuses is asked for
@@ -496,18 +462,13 @@ class AIHawk(App[None]):
 
     async def read_resume(self) -> bool:
         """The resume given on the command line or asked for, until it is a file, and read; False when the person has none for now."""
-        telemetry = self.session.telemetry
         path = self.resume
-        if path is None:
-            telemetry.step("resume_asked")
         while path is None:
             path = await self.resume_prompt()
             if path is None:
-                telemetry.step("resume_missing")
                 self.say(NO_RESUME, again=True)
                 return False
             if not path.is_file():
-                telemetry.step("resume_not_found")
                 self.say("No file at that path.")
                 path = None
         self.resume = None
@@ -515,13 +476,11 @@ class AIHawk(App[None]):
         try:
             await self.session.load_resume(path)
         except Exception as error:
-            telemetry.step("resume_failed", error=error_name(error), kind=path.suffix.lower())
-            self.reported = error
+            self.resume_error = error
             # A file that is fine, and a key, an account or a service that was not: the same file is tried again with one key press.
             self.remembered = path if account_problem(error) or not_answering(error) or refused(error) else None
             raise
         self.remembered = None
-        telemetry.step("resume_read", kind=path.suffix.lower())
         # A new resume is a new search: the jobs of the old one that nobody applied to give way to the new one's.
         self.forget_untried()
         self.show_heading()
@@ -541,7 +500,6 @@ class AIHawk(App[None]):
         def missing(answer: str) -> str | None:
             # In the dialog, which stays open, so that the person sees it: the log is behind it.
             if answer and not self.as_path(answer).is_file():
-                self.session.telemetry.step("resume_not_found")
                 return "No file at that path."
             return None
 
@@ -637,7 +595,6 @@ class AIHawk(App[None]):
         if self.session.library.complete() and self.waited and not self.told_ready:
             # The count of the wait gives way: the person sees it is over.
             self.told_ready = True
-            self.session.telemetry.step("jobs_ready", chunks=done)
             self.query_one(Said).say("All the jobs are here.", again=True)
             self.session.bring_engine()
         else:
@@ -1038,12 +995,11 @@ class AIHawk(App[None]):
         self.apply_selected()
 
     def browser_ready(self) -> bool:
-        """Whether the browser can open here; if not, each cause is said with the one thing to do, and told to the makers by its name."""
+        """Whether the browser can open here; show how to fix each issue."""
         # The profile is asked about only while AIHawk's own browser is not open: then a lock is another window's.
         blockers = browser_blockers(None if self.session.browsers else self.session.config.browser_profile)
         for blocker in blockers:
             self.say(blocker.words)
-            self.session.telemetry.step(blocker.name)
         return not blockers
 
     def busy(self) -> bool:
@@ -1134,10 +1090,7 @@ class AIHawk(App[None]):
         again: the next ones go on, each with its own line saying why."""
         if self.mail_left:
             return False
-        telemetry = self.session.telemetry
-        telemetry.step("mail_asked")
         ready = await self.set_up_mail(MAIL_CODE_QUESTION)
-        telemetry.step("mail_ready" if ready else "mail_later")
         self.mail_left = not ready
         return ready
 

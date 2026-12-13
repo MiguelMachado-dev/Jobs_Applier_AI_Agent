@@ -15,6 +15,7 @@ from openai import AsyncOpenAI
 
 from aihawk.config import DEFAULT_BASE_URL, DEFAULT_DECISION_MODEL, load_config
 from aihawk.database import Job
+from aihawk.llm import OpenAIClient
 from aihawk.scoring import CONCURRENT, DESCRIPTION_CHARS, NOT_JUDGED, fits, question, score
 
 KEY = "sk-test-key"
@@ -24,7 +25,7 @@ ASKED = question("Senior Python work.", "Rome, Italy")
 
 def client_with(handler: Any) -> AsyncOpenAI:
     """The client the session makes, with the endpoint behind it: the same retries and timeout as llm.make_client."""
-    return AsyncOpenAI(base_url=DEFAULT_BASE_URL, api_key=KEY, max_retries=5, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return OpenAIClient(base_url=DEFAULT_BASE_URL, api_key=KEY, max_retries=5, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
 def completion(content: Any) -> httpx.Response:
@@ -60,8 +61,11 @@ def test_the_request_goes_to_chat_completions_with_the_key_the_question_and_a_st
     assert run(client_with(answering(0.8, seen)), [JOB]) == [0.8]
     (request,) = seen
     assert str(request.url) == "https://api.openai.com/v1/chat/completions"
+    assert request.headers["user-agent"] == "AIHawk"
+    assert not any(name.startswith("x-stainless-") for name in request.headers)
     assert request.headers["authorization"] == "Bearer " + KEY
     body = json.loads(request.content)
+    assert body["store"] is False
     assert body["model"] == DEFAULT_DECISION_MODEL and body["reasoning_effort"] == "medium"
     schema = body["response_format"]["json_schema"]
     assert schema["strict"] is True

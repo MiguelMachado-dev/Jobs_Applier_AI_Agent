@@ -34,13 +34,12 @@ from textual.widgets import DataTable, Input, RichLog, Static
 import aihawk.tui as tui_module
 from aihawk import apply as apply_module
 from aihawk import session as session_module
-from aihawk import telemetry
 from aihawk.apply import Outcome
 from aihawk.cli import main as cli_main
 from aihawk.config import Config, ConfigError, load_config
 from aihawk.database import Job
 from aihawk.library import Library
-from aihawk.llm import cause, error_name, explain, known, refused
+from aihawk.llm import cause, explain, known, refused
 from aihawk.profile import import_answers_file, install_resume, read_resume
 from aihawk.screens import Choice, Confirm, JobDetails, Said, SendBatch, SentDetails, SentList, Settings, SignIn, StopSending, TextPrompt
 from aihawk.session import Session
@@ -295,55 +294,38 @@ def test_space_space_a_then_enter_sends_each_selected_job_once_and_asks_no_quest
     assert Path(calls[0]["cv_file"]).is_file()
 
 
-async def send_applications(home: Path, resume: Path, keys: list[str], outcomes: list[Outcome]) -> None:
-    """The jobs the keys select, applied to with scripted outcomes."""
-    app = scripted_app(home, resume)
-    fake_apply(app, outcomes, [])
-    async with app.run_test(size=(140, 40)) as pilot:
-        await settle(pilot, app)
-        await pilot.press(*keys, "a")
-        await wait_for_screen(pilot, SendBatch)
-        await pilot.press("enter")
-        await wait_for_apply(pilot, app)
-
-
-def test_an_application_is_sent_to_posthog_with_how_it_went_and_the_tokens_and_no_price(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
+def test_local_jobs_and_scripted_applications_need_no_network_or_installation_id(
+    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    asyncio.run(send_applications(home, resume, ["space", "space"], [Outcome("submitted", "sent", steps=12), Outcome("blocked", "a puzzle", reason="captcha", steps=4)]))
-    applications = [event for event in tracked if event["event"] == "application"]
-    assert [(event["properties"]["outcome"], event["properties"]["reason"], event["properties"]["steps"]) for event in applications] == [
-        ("submitted", "", 12), ("blocked", "captcha", 4)]
-    sent = applications[0]
-    assert sent["api_key"] == telemetry.PROJECT_KEY and sent["properties"]["site"] == "lever" and sent["properties"]["plugin"] is True
-    assert sent["properties"]["gateway"] == "api.openai.com" and sent["properties"]["forms_model"]
-    assert {"input_tokens", "output_tokens", "models", "tokens_by_model"} <= set(sent["properties"]) and "cost" not in sent["properties"]
-    assert {"app_started", "search", "jobs_scored"} <= {event["event"] for event in tracked}
+    import socket
 
+    connections = []
 
-def test_no_event_carries_anything_about_the_person_or_the_job_and_all_have_one_id(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
-) -> None:
-    outcomes = [Outcome("submitted", "sent"), Outcome("submitted", "sent"), Outcome("submitted", "sent")]
-    asyncio.run(send_applications(home, resume, ["space", "space", "space"], outcomes))
-    assert len({event["distinct_id"] for event in tracked}) == 1
-    text = json.dumps(tracked)
-    assert not any(word in text for word in ("Ada", "ada@example.com", "Bestco", "Lowly", "Noplugin", "jobs.lever.co/beta", "nobody.example"))
+    def unexpected_connection(sock: socket.socket, address: Any) -> None:
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            connections.append(address)
+            raise OSError("unexpected network connection")
+        connect(sock, address)
 
+    connect = socket.socket.connect
+    monkeypatch.delenv("AIHAWK_DRY_RUN", raising=False)
 
-def test_a_form_on_a_company_host_is_the_site_other_and_its_host_is_in_no_event(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
-) -> None:
-    asyncio.run(send_applications(home, resume, ["down", "down", "space"], [Outcome("submitted", "sent")]))
-    (application,) = [event for event in tracked if event["event"] == "application"]
-    assert application["properties"]["site"] == "other" and application["properties"]["plugin"] is False
-    assert "nobody" not in json.dumps(tracked)
+    async def run() -> None:
+        # Windows creates a loopback socket pair when asyncio starts its event loop.
+        monkeypatch.setattr(socket.socket, "connect", unexpected_connection)
+        app = scripted_app(home, resume)
+        fake_apply(app, [Outcome("submitted", "sent"), Outcome("blocked", "a puzzle", reason="captcha")], [])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            await pilot.press("space", "space", "a")
+            await wait_for_screen(pilot, SendBatch)
+            await pilot.press("enter")
+            await wait_for_apply(pilot, app)
+            assert {item.status for item in app.session.store.sent()} == {"submitted", "blocked"}
 
-
-def test_a_dry_run_is_not_counted(home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AIHAWK_DRY_RUN", "1")
-    asyncio.run(send_applications(home, resume, ["space"], [Outcome("blocked", "Dry run: nothing sent.")]))
-    assert tracked == []
+    asyncio.run(run())
+    assert connections == []
+    assert not (home / "data" / "install_id").exists()
 
 
 def test_escape_on_the_batch_sends_none_and_the_selection_stays(home: Path, resume: Path, restored_apply: Any) -> None:
@@ -388,8 +370,8 @@ def test_on_a_mac_the_start_says_applying_does_not_work_and_a_sends_nothing(
     assert calls == []
 
 
-def test_a_linux_with_no_desktop_says_so_at_the_start_and_before_a_batch_and_sends_nothing_and_tells_only_the_cause_name(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+def test_a_linux_with_no_desktop_says_so_at_the_start_and_before_a_batch_and_sends_nothing(
+    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import aihawk.readiness as readiness_module
 
@@ -414,9 +396,6 @@ def test_a_linux_with_no_desktop_says_so_at_the_start_and_before_a_batch_and_sen
 
     asyncio.run(run())
     assert calls == []
-    named = [event["properties"] for event in tracked if event["event"] == "start_step" and event["properties"]["step"] == "no_display"]
-    assert len(named) == 2
-    assert all(properties.get("error") is None and properties.get("kind") is None and properties.get("chunks") is None for properties in named)
 
 
 def test_on_windows_the_start_and_a_say_nothing_about_a_desktop_and_a_opens_the_batch(
@@ -626,24 +605,7 @@ def test_a_second_start_goes_straight_to_the_list_without_asking(home: Path, res
     assert asyncio.run(run(None)) == [0]
 
 
-def test_a_start_says_each_step_and_closing_says_where_it_was_and_whether_it_searched(
-    home: Path, resume: Path, tracked: list[dict[str, Any]]
-) -> None:
-    async def run() -> None:
-        app = scripted_app(home, resume)
-        async with app.run_test(size=(140, 40)) as pilot:
-            await settle(pilot, app)
-
-    asyncio.run(run())
-    steps = [event["properties"]["step"] for event in tracked if event["event"] == "start_step"]
-    # The first job is on screen once, and the jobs are all here once; which comes first depends on how fast the chunks come.
-    assert steps[:2] == ["resume_read", "jobs_downloading"] and sorted(steps[2:]) == ["first_jobs", "jobs_ready"]
-    (closed,) = [event for event in tracked if event["event"] == "app_closed"]
-    assert closed["properties"]["searched"] is True and closed["properties"]["last_step"] == steps[-1]
-    assert all(isinstance(event["properties"]["seconds"], float) for event in tracked if event["properties"].get("step") == "first_jobs")
-
-
-def test_a_resume_that_cannot_be_read_is_one_event_with_its_kind_and_not_two(home: Path, tmp_path: Path, tracked: list[dict[str, Any]]) -> None:
+def test_a_resume_that_cannot_be_read_shows_the_problem(home: Path, tmp_path: Path) -> None:
     empty = tmp_path / "empty.txt"
     empty.write_text("too short", encoding="utf-8")
 
@@ -651,10 +613,10 @@ def test_a_resume_that_cannot_be_read_is_one_event_with_its_kind_and_not_two(hom
         app = scripted_app(home, empty)
         async with app.run_test(size=(140, 40)) as pilot:
             await settle(pilot, app)
+            assert "no text to read" in log_text(app)
+            assert not app.session.config.cv.exists()
 
     asyncio.run(run())
-    failures = [event["properties"] for event in tracked if event["event"] == "start_step"]
-    assert [(step["step"], step["error"], step["kind"]) for step in failures] == [("resume_failed", "ResumeNoText", ".txt")]
 
 
 @pytest.mark.parametrize("name", ["cv.txt", "cv.md"])
@@ -710,7 +672,7 @@ def test_an_old_word_file_says_what_to_do(tmp_path: Path) -> None:
         read_resume(path)
 
 
-def test_each_problem_with_a_resume_file_has_its_own_name_in_what_the_makers_are_told(tmp_path: Path) -> None:
+def test_each_problem_with_a_resume_file_has_its_own_exception(tmp_path: Path) -> None:
     short = tmp_path / "short.txt"
     short.write_text("too short", encoding="utf-8")
     old = tmp_path / "cv.doc"
@@ -731,7 +693,7 @@ def test_each_problem_with_a_resume_file_has_its_own_name_in_what_the_makers_are
     for path, name in cases:
         with pytest.raises(ConfigError) as caught:
             read_resume(path)
-        assert error_name(caught.value) == name, path.name
+        assert type(caught.value).__name__ == name, path.name
 
 
 def test_a_new_resume_never_invents_a_contact_detail(home: Path, resume: Path) -> None:
@@ -901,7 +863,7 @@ def test_a_key_from_the_environment_that_openai_refuses_is_named_and_not_asked_f
 def test_a_failed_model_call_says_in_plain_words_what_happened_and_what_to_do(error: Exception, words: str) -> None:
     text = explain(error)
     assert words in text
-    # The error's own text is for the makers: no code, no brackets, no number.
+    # Show the user what to do without exposing the raw error.
     assert str(error) not in text and "(" not in text
 
 
@@ -1156,24 +1118,20 @@ def closed_posting_session(home: Path, resume: Path, url: str, monkeypatch: pyte
 
 
 def test_a_closed_posting_ends_at_once_with_no_browser_and_no_ai_call(
-    home: Path, resume: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session, model, asked, opened = closed_posting_session(home, resume, "https://jobs.lever.co/acme/1", monkeypatch, closed=True)
     outcome = asyncio.run(session.apply(session.store.get("one"), lambda _: None))  # type: ignore[arg-type]
     assert (outcome.status, outcome.reason) == ("blocked", "closed")
     assert outcome.summary == "This posting is closed: it was not opened."
     assert asked == ["https://jobs.lever.co/acme/1"]
-    # No browser was opened or counted, and the AI service was not asked for anything, not even its price list.
+    # No browser opened and the AI service received no requests.
     assert opened == [] and session.browsers == 0
     assert model.requests == [] and model.posts == []
     # It is kept like any other application: its status, its reason, a cost of nothing, and the file for the person.
     (sent,) = session.store.sent()
     assert (sent.status, sent.reason, sent.note, sent.cost) == ("blocked", "closed", outcome.summary, 0.0)
     assert "https://jobs.lever.co/acme/1" in (home / "applied.csv").read_text(encoding="utf-8-sig")
-    # And told to AIHawk's makers under the name a browser that finds the page closed gives too.
-    (event,) = [event["properties"] for event in tracked if event["event"] == "application"]
-    assert (event["outcome"], event["reason"], event["steps"], event["site"]) == ("blocked", "closed", 0, "lever")
-    assert (event["input_tokens"], event["output_tokens"], event["models"]) == (0, 0, [])
     session.close()
 
 
@@ -1213,12 +1171,8 @@ async def apply_to_the_first_job(pilot: Any, app: AIHawk, outcomes: list[Outcome
     await wait_for_screen(pilot, TextPrompt)
 
 
-def steps_sent(tracked: list[dict[str, Any]]) -> list[str]:
-    return [event["properties"]["step"] for event in tracked if event["event"] == "start_step"]
-
-
 def test_a_mailbox_set_up_is_not_asked_at_the_start_and_a_code_it_cannot_read_asks_at_that_application_and_it_is_sent_again(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The mailbox is set up, as the home's is, but its sign-in has lapsed: only a code it cannot read asks again.
     server = ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"})
@@ -1231,7 +1185,6 @@ def test_a_mailbox_set_up_is_not_asked_at_the_start_and_a_code_it_cannot_read_as
             await settle(pilot, app)
             # The jobs are on the screen and nothing was asked about the mail.
             assert not isinstance(app.screen, TextPrompt) and companies(app) == ["Bestco", "Lowly", "Noplugin"]
-            assert not {"mail_asked", "mail_ready", "mail_later"} & set(steps_sent(tracked))
             await apply_to_the_first_job(pilot, app, [NO_MAIL, Outcome("submitted", "sent")], calls)
             assert app.screen.question == "A site sent a code to your email. Which email is it, so AIHawk can read it?"
             assert app.screen.query_one(Input).value == "ada@example.com"
@@ -1248,11 +1201,10 @@ def test_a_mailbox_set_up_is_not_asked_at_the_start_and_a_code_it_cannot_read_as
     assert server.calls[-1] == ("browser_close", {})
     assert [call["job"].company for call in calls] == ["Bestco", "Bestco"]
     assert mail_saved(home) == ("ada@gmail.com", "gmail")
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
 
 
 def test_a_code_it_cannot_read_in_the_middle_of_a_batch_asks_at_once_and_that_job_is_sent_again_before_the_next_ones(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scripted_server(monkeypatch, ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"}))
     calls: list[Any] = []
@@ -1278,7 +1230,6 @@ def test_a_code_it_cannot_read_in_the_middle_of_a_batch_asks_at_once_and_that_jo
     asyncio.run(run())
     assert [call["job"].company for call in calls] == ["Bestco", "Lowly", "Lowly", "Noplugin"]
     assert mail_saved(home)[1] == "gmail"
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
 
 
 def test_a_job_that_stops_for_the_code_again_after_the_mailbox_is_ready_is_not_sent_a_third_time(
@@ -1309,7 +1260,7 @@ def test_a_job_that_stops_for_the_code_again_after_the_mailbox_is_ready_is_not_s
 
 
 def test_the_mail_left_for_later_by_a_code_in_a_batch_is_not_asked_again_by_the_next_code_in_the_same_run(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
+    home: Path, resume: Path, restored_apply: Any
 ) -> None:
     calls: list[Any] = []
 
@@ -1331,11 +1282,10 @@ def test_the_mail_left_for_later_by_a_code_in_a_batch_is_not_asked_again_by_the_
 
     asyncio.run(run())
     assert [call["job"].company for call in calls] == ["Bestco", "Lowly", "Noplugin"]
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
 
 
 def test_escape_at_the_sign_in_leaves_the_mailbox_not_connected_and_the_next_launch_asks_again(
-    home: Path, resume: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = Store(home / "data" / "jobs.db")
     store.set_state(MAIL_PROVIDER, "")
@@ -1363,7 +1313,6 @@ def test_escape_at_the_sign_in_leaves_the_mailbox_not_connected_and_the_next_lau
     asyncio.run(launch("ada@gmail.com"))
     assert mail_saved(home) == ("ada@gmail.com", "later")
     asyncio.run(launch(None))
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later", "mail_asked", "mail_later"]
 
 
 def mail_saved(home: Path) -> tuple[str, str]:
@@ -1376,7 +1325,7 @@ def mail_saved(home: Path) -> tuple[str, str]:
 
 
 def test_the_mail_left_for_later_at_the_start_is_not_asked_again_by_a_code_in_a_batch_in_the_same_run(
-    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
+    home: Path, resume: Path, restored_apply: Any
 ) -> None:
     store = Store(home / "data" / "jobs.db")
     store.set_state(MAIL_PROVIDER, "")
@@ -1402,11 +1351,10 @@ def test_the_mail_left_for_later_at_the_start_is_not_asked_again_by_a_code_in_a_
             assert app.query_one(Said).said.count("Mail left for later: e, then Your mail.") == 1
 
     asyncio.run(run())
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
 
 
 def test_the_mail_is_asked_at_the_start_after_the_resume_and_before_the_jobs_when_no_mailbox_is_set_up(
-    home: Path, resume: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = Store(home / "data" / "jobs.db")
     store.set_state(MAIL_PROVIDER, "")
@@ -1420,7 +1368,6 @@ def test_the_mail_is_asked_at_the_start_after_the_resume_and_before_the_jobs_whe
             # The resume is read; the jobs are not shown yet.
             assert app.screen.question == "Some job sites email a code to confirm it is you. Which email do you apply with?"
             assert app.session.config.cv.is_file() and companies(app) == []
-            assert steps_sent(tracked).count("mail_asked") == 1 and "mail_ready" not in steps_sent(tracked)
             app.screen.query_one(Input).value = "ada@gmail.com"
             await pilot.press("enter")
             await wait_for_screen(pilot, SignIn)
@@ -1430,10 +1377,9 @@ def test_the_mail_is_asked_at_the_start_after_the_resume_and_before_the_jobs_whe
 
     asyncio.run(run())
     assert mail_saved(home)[1] == "gmail"
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
 
 
-def test_the_mail_left_for_later_in_an_earlier_launch_is_asked_again_in_a_new_one(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
+def test_the_mail_left_for_later_in_an_earlier_launch_is_asked_again_in_a_new_one(home: Path, resume: Path) -> None:
     store = Store(home / "data" / "jobs.db")
     store.set_state(MAIL_PROVIDER, "later")
     store.close()
@@ -1448,10 +1394,9 @@ def test_the_mail_left_for_later_in_an_earlier_launch_is_asked_again_in_a_new_on
             assert app.mail_left and app.session.mail()[1] == "later"
 
     asyncio.run(run())
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
 
 
-def test_the_mail_is_not_asked_twice_in_one_launch_when_the_start_runs_again(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
+def test_the_mail_is_not_asked_twice_in_one_launch_when_the_start_runs_again(home: Path, resume: Path) -> None:
     store = Store(home / "data" / "jobs.db")
     store.set_state(MAIL_PROVIDER, "")
     store.close()
@@ -1469,7 +1414,6 @@ def test_the_mail_is_not_asked_twice_in_one_launch_when_the_start_runs_again(hom
             assert not isinstance(app.screen, TextPrompt) and companies(app) == ["Bestco", "Lowly", "Noplugin"]
 
     asyncio.run(run())
-    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
 
 
 def test_the_mail_question_is_plain_and_an_address_that_is_neither_gmail_nor_outlook_is_asked_once_then_left(
@@ -1788,7 +1732,7 @@ def choice_rows(app: AIHawk) -> list[str]:
     return [str(app.screen.query_one(DataTable).get_row(key.value)[0]) for key in app.screen.query_one(DataTable).rows]
 
 
-def test_with_no_key_the_first_screen_is_a_choice_that_says_what_it_is_for_and_what_it_costs(home: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+def test_with_no_key_the_first_screen_is_a_choice_that_says_what_it_is_for_and_what_it_costs(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
 
     async def run() -> None:
@@ -1809,10 +1753,9 @@ def test_with_no_key_the_first_screen_is_a_choice_that_says_what_it_is_for_and_w
             await pilot.press("escape")
 
     asyncio.run(run())
-    assert steps_of(tracked)[:2] == ["key_asked", "key_missing"]
 
 
-def test_i_have_a_key_goes_to_the_masked_input_and_the_key_is_kept(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+def test_i_have_a_key_goes_to_the_masked_input_and_the_key_is_kept(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
     opened: list[str] = []
     monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
@@ -1835,10 +1778,9 @@ def test_i_have_a_key_goes_to_the_masked_input_and_the_key_is_kept(home: Path, r
     asyncio.run(run())
     assert opened == []
     assert (home / "key").read_text(encoding="utf-8") == "sk-test-mine"
-    assert steps_of(tracked)[:2] == ["key_asked", "key_saved"]
 
 
-def test_open_the_sign_up_page_opens_the_browser_and_goes_on_to_the_input(home: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+def test_open_the_sign_up_page_opens_the_browser_and_goes_on_to_the_input(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
     opened: list[str] = []
     monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
@@ -1858,10 +1800,9 @@ def test_open_the_sign_up_page_opens_the_browser_and_goes_on_to_the_input(home: 
             assert app.query_one("#no-key").display
 
     asyncio.run(run())
-    assert steps_of(tracked)[:3] == ["key_asked", "key_page_opened", "key_missing"]
 
 
-def test_later_then_k_brings_the_choice_back_and_a_key_ends_the_message(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]) -> None:
+def test_later_then_k_brings_the_choice_back_and_a_key_ends_the_message(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
 
     async def run() -> None:
@@ -1892,7 +1833,6 @@ def test_later_then_k_brings_the_choice_back_and_a_key_ends_the_message(home: Pa
             assert not isinstance(app.screen, Choice)
 
     asyncio.run(run())
-    assert steps_of(tracked)[:5] == ["key_asked", "key_missing", "key_asked", "key_saved", "resume_read"]
 
 
 def test_a_key_that_was_refused_goes_straight_to_the_input_with_its_problem_and_not_to_the_choice(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2482,7 +2422,7 @@ def hold_second_chunk(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
 
 
 def test_the_jobs_of_the_first_chunk_are_shown_while_the_rest_still_comes_and_the_first_page_freezes_when_all_are_here(
-    home: Path, resume: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]
+    home: Path, resume: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     two_chunk_home(home, tmp_path)
     gate = hold_second_chunk(monkeypatch)
@@ -2508,8 +2448,6 @@ def test_the_jobs_of_the_first_chunk_are_shown_while_the_rest_still_comes_and_th
             assert last_line(app) in ("All the jobs are here.", "Page 2 ready.")
 
     asyncio.run(run())
-    steps = [event["properties"]["step"] for event in tracked if event["event"] == "start_step"]
-    assert steps.count("first_jobs") == 1 and steps.count("jobs_ready") == 1 and steps.index("first_jobs") < steps.index("jobs_ready")
 
 
 def test_while_the_jobs_come_the_right_arrow_says_when_more_pages_come(home: Path, resume: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3263,22 +3201,6 @@ def test_only_a_401_is_a_refused_key_a_403_never_makes_the_key_forgotten() -> No
         assert not refused(error)
 
 
-@pytest.mark.parametrize(
-    ("error", "name"),
-    [
-        (refusal(402, "x", "insufficient_user_quota"), "APIStatusError 402 insufficient_user_quota"),
-        (refusal(403, "x", "pre_consume_token_quota_failed", PermissionDeniedError), "PermissionDeniedError 403 pre_consume_token_quota_failed"),
-        (status_error(PermissionDeniedError, 403), "PermissionDeniedError 403"),
-        (status_error(AuthenticationError, 401), "AuthenticationError 401"),
-        (refusal(403, "x", "a code with spaces and <markup>", PermissionDeniedError), "PermissionDeniedError 403"),
-        (APIConnectionError(request=REQUEST), "APIConnectionError"),
-        (ValueError("x"), "ValueError"),
-    ],
-)
-def test_an_error_is_told_to_the_makers_with_its_status_and_the_services_code(error: Exception, name: str) -> None:
-    assert error_name(error) == name
-
-
 class ResumeRefused(ScriptedModelForApp):
     """The account refuses what reading the resume asks, until `error` is None."""
 
@@ -3292,7 +3214,7 @@ class ResumeRefused(ScriptedModelForApp):
         return await super()._create(**request)
 
 
-def test_no_credit_at_the_resume_says_so_and_r_asks_for_the_same_file_again(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
+def test_no_credit_at_the_resume_says_so_and_r_asks_for_the_same_file_again(home: Path, resume: Path) -> None:
     async def run() -> None:
         app = AIHawk(home, resume)
         model = ResumeRefused(refusal(402, "no quota", "insufficient_user_quota"))
@@ -3316,9 +3238,6 @@ def test_no_credit_at_the_resume_says_so_and_r_asks_for_the_same_file_again(home
             await pilot.press("escape")
 
     asyncio.run(run())
-    failed = [event["properties"] for event in tracked if event["event"] == "start_step" and event["properties"]["step"] == "resume_failed"]
-    assert [(step["error"], step["kind"]) for step in failed] == [("APIStatusError 402 insufficient_user_quota", ".txt")]
-    assert "resume_read" in steps_of(tracked)
 
 
 @pytest.mark.parametrize(
@@ -3543,12 +3462,6 @@ def with_billing(app: AIHawk, billing: Billing) -> None:
     app.session.key_client = lambda key: SimpleNamespace(get=billing.get)  # type: ignore[method-assign,assignment]
 
 
-def steps_of(tracked: list[dict[str, Any]]) -> list[str]:
-    return [event["properties"]["step"] for event in tracked if event["event"] == "start_step"]
-
-
-
-
 @pytest.mark.parametrize(
     "answer",
     [
@@ -3560,7 +3473,7 @@ def steps_of(tracked: list[dict[str, Any]]) -> list[str]:
     ],
 )
 def test_the_credit_question_is_never_asked_when_the_service_says_there_is_some_or_says_nothing_usable(
-    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]], answer: Any
+    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, answer: Any
 ) -> None:
     monkeypatch.delenv("OPENAI_API_KEY")
 
@@ -3576,7 +3489,6 @@ def test_the_credit_question_is_never_asked_when_the_service_says_there_is_some_
             assert companies(app) == ["Bestco", "Lowly", "Noplugin"]
 
     asyncio.run(run())
-    assert not any(step.startswith("no_credit") or step == "credit_added" for step in steps_of(tracked))
 
 
 
@@ -3621,7 +3533,7 @@ FREE_PLAN_WORDS = "OpenAI is limiting this account: its credit or usage tier is 
 
 
 def test_a_resume_refused_as_too_many_requests_says_the_free_plan_is_not_enough_and_enter_reads_it_again(
-    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]
+    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     opened: list[str] = []
     import aihawk.screens as screens_module
@@ -3648,12 +3560,9 @@ def test_a_resume_refused_as_too_many_requests_says_the_free_plan_is_not_enough_
 
     asyncio.run(run())
     assert opened == ["https://platform.openai.com/api-keys"]
-    steps = steps_of(tracked)
-    assert steps[steps.index("free_plan_told") :][:3] == ["free_plan_told", "free_plan_retry", "resume_read"]
-    assert "free_plan_later" not in steps
 
 
-def test_a_resume_still_refused_as_too_many_requests_is_told_again_on_each_try(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
+def test_a_resume_still_refused_as_too_many_requests_is_told_again_on_each_try(home: Path, resume: Path) -> None:
     async def run() -> None:
         app = AIHawk(home, resume)
         app.session._client = ResumeRefused(status_error(RateLimitError, 429))  # type: ignore[assignment]
@@ -3667,11 +3576,10 @@ def test_a_resume_still_refused_as_too_many_requests_is_told_again_on_each_try(h
             await settle(pilot, app)
 
     asyncio.run(run())
-    assert [step for step in steps_of(tracked) if step.startswith("free_plan")] == ["free_plan_told", "free_plan_retry", "free_plan_told", "free_plan_later"]
 
 
 def test_escape_on_the_free_plan_question_leaves_the_line_that_says_r_reads_the_resume_again(
-    home: Path, resume: Path, tracked: list[dict[str, Any]]
+    home: Path, resume: Path
 ) -> None:
     async def run() -> None:
         app = AIHawk(home, resume)
@@ -3691,12 +3599,10 @@ def test_escape_on_the_free_plan_question_leaves_the_line_that_says_r_reads_the_
             await pilot.press("escape")
 
     asyncio.run(run())
-    steps = steps_of(tracked)
-    assert "free_plan_told" in steps and "free_plan_later" in steps and "free_plan_retry" not in steps
 
 
 def test_too_many_requests_while_scoring_does_not_say_the_free_plan_is_not_enough(
-    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch, tracked: list[dict[str, Any]]
+    home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tui_module, "RETRY_PAUSES", (0.01, 0.01, 0.01, 0.01))
 
@@ -3713,11 +3619,9 @@ def test_too_many_requests_while_scoring_does_not_say_the_free_plan_is_not_enoug
             assert not isinstance(app.screen, Confirm)
 
     asyncio.run(run())
-    assert not any(step.startswith("free_plan") for step in steps_of(tracked))
-    assert "resume_read" in steps_of(tracked)
 
 
-def test_no_credit_at_the_resume_is_not_the_free_plan_question(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
+def test_no_credit_at_the_resume_is_not_the_free_plan_question(home: Path, resume: Path) -> None:
     async def run() -> None:
         app = AIHawk(home, resume)
         app.session._client = ResumeRefused(refusal(402, "no quota", "insufficient_user_quota"))  # type: ignore[assignment]
@@ -3728,4 +3632,3 @@ def test_no_credit_at_the_resume_is_not_the_free_plan_question(home: Path, resum
             assert last_line(app) == NO_CREDIT_WORDS.format("press r: your resume is remembered.")
 
     asyncio.run(run())
-    assert not any(step.startswith("free_plan") for step in steps_of(tracked))

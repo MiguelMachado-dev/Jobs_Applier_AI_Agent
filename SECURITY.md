@@ -38,6 +38,6 @@ AIHawk reads job pages written by strangers, fills their forms, and sends applic
 
 - **It goes out in your name, unread.** Where your resume says nothing, the model writes "Please see my attached CV", picks the closest option or a plausible number, and ticks the boxes the form requires, the right to work included. You answer for all of it, and some sites do not allow this.
 - **Nothing checks the model in the browser.** It could send early or half filled: [SECURITY.md](SECURITY.md).
-- **Your data.** Your CV and the pages go to OpenAI. The rest stays in `~/.aihawk`.
+- **Your data.** OpenAI receives your CV and relevant page content. The job sites and any connected mailbox receive browser requests. This branch keeps application records locally and sends no usage reports. See [data and privacy](docs/configuration.md#data-and-privacy).
 - **Downloads.** About 0.7 GB of jobs at the first start (the last 15 days; the whole database, 60 days, is about 2 GB) and a browser of about 430 MB (the first application brings it).
 - **The job data is not ours.** Some sources state no licence, and one asks not to be republished: [every source](docs/data-sources.md).

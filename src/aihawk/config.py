@@ -26,10 +26,9 @@ DEFAULT_DECISION_MODEL = "gpt-6.2-sol"
 # per posting and most of the calls, at DECISION_REASONING_EFFORT. A model set in aihawk.yaml must accept its value.
 REASONING_EFFORT = "high"
 DECISION_REASONING_EFFORT = "medium"
-# The Hugging Face dataset the pipeline publishes to. It was GitHub's releases until 2026-11-08: see pipeline/publish.py.
-# Set in the environment, an application is a trial: the form is filled and the send control named, and nothing is sent, nor
-# counted. Read in one place, so what is sent and what is counted can never disagree about it.
+# A trial fills the form and stops before the final click.
 DRY_RUN_ENV = "AIHAWK_DRY_RUN"
+# The Hugging Face dataset the pipeline publishes to.
 DEFAULT_DATABASE = "https://huggingface.co/datasets/feder-cr/jobs/resolve/main/library/manifest.json"
 # The manifest of the layout before 2026-11-09, which a settings file may still name: it means the default now.
 OLD_DATABASE = "https://huggingface.co/datasets/feder-cr/jobs/resolve/main/manifest.json"

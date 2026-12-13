@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -34,109 +37,60 @@ PRICES = {
 TIMEOUT = 180.0
 
 
-# A spend's total and tokens at one moment: see Spend.mark.
-Mark = tuple[float, dict[str, tuple[int, int, int]]]
+class OpenAIClient(AsyncOpenAI):
+    """Send the API request without SDK diagnostics about the user's computer."""
+
+    async def _prepare_request(self, request: Any) -> None:
+        await super()._prepare_request(request)
+        # The SDK adds headers on each retry, after merging the default headers.
+        for name in list(request.headers):
+            if name.lower().startswith("x-stainless-"):
+                del request.headers[name]
+        request.headers["User-Agent"] = "AIHawk"
 
 
+@dataclass
 class Spend:
-    """What the model calls cost, in dollars: each call's tokens at the gateway's own price for its model, added up. The
-    tokens each model took in, gave out and read from the gateway's cache are counted too, every call, priced or not.
+    """The estimated cost in dollars shown in the application details."""
 
-    The prices come from PRICES and from the gateway's /models list where it gives any, and give each call's cost the moment it
-    ends. A gateway that keeps a record of what it charged is read by `settle`, which corrects the total. A model neither prices
-    is counted as a call of unknown cost.
-    """
+    total: float = 0.0
 
-    def __init__(self) -> None:
-        self.prices: dict[str, tuple[float, float, float]] = dict(PRICES)  # per token: prompt, completion, cached prompt
-        self.total = 0.0
-        self.unpriced = 0
-        self.loaded = False
-        self.pending: list[tuple[str, float]] = []  # the gateway's id of each call not yet settled, and its estimate
-        # The tokens each model took in, gave out, and of those taken in, read from the cache.
-        self.tokens: dict[str, tuple[int, int, int]] = {}
-
-    async def load_prices(self, client: AsyncOpenAI) -> None:
-        """The price list, once. A gateway that does not give one leaves every call unpriced; nothing else stops."""
-        if self.loaded:
+    def note(self, model: str, usage: Any) -> None:
+        if usage is None or model not in PRICES:
             return
-        self.loaded = True
-        try:
-            listed = await client.get("/models", cast_to=dict)
-        except Exception:  # noqa: BLE001  The list is a convenience: a search or an application must not wait on it.
-            return
-        for model in (listed.get("data") or []) if isinstance(listed, dict) else []:
-            pricing = model.get("pricing") or {}
-            try:
-                self.prices[model["id"]] = (float(pricing["prompt"]), float(pricing["completion"]), float(pricing.get("input_cache_read") or pricing["prompt"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-
-    def note(self, model: str, usage: Any, request_id: str = "") -> float:
-        """One call's cost, estimated from its usage and added to the total; its gateway id kept for settling. Zero, and one more
-        unpriced call, when the price is unknown."""
-        if usage is None:
-            # A client that says nothing about tokens: nothing to count or estimate, and nothing to call unpriced.
-            if request_id:
-                self.pending.append((request_id, 0.0))
-            return 0.0
         prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
         completion = int(getattr(usage, "completion_tokens", 0) or 0)
         details = getattr(usage, "prompt_tokens_details", None)
         cached = int(getattr(details, "cached_tokens", 0) or 0)
-        taken, given, read = self.tokens.get(model, (0, 0, 0))
-        self.tokens[model] = (taken + prompt, given + completion, read + cached)
-        estimate = 0.0
-        if (price := self.prices.get(model)) is not None:
-            estimate = (prompt - cached) * price[0] + cached * price[2] + completion * price[1]
-            self.total += estimate
-        else:
-            self.unpriced += 1
-        if request_id:
-            self.pending.append((request_id, estimate))
-        return estimate
-
-    def mark(self) -> Mark:
-        """Where the count stands now, to ask later what came after it."""
-        return self.total, dict(self.tokens)
-
-    def since(self, mark: Mark) -> tuple[float, dict[str, tuple[int, int, int]]]:
-        """What the calls after `mark` cost, and the tokens each model took in, gave out and read from the cache in them; a model
-        whose three counts did not change is left out."""
-        total, before = mark
-        used = {}
-        for model, counts in self.tokens.items():
-            counts_before = before.get(model, (0, 0, 0))
-            if counts != counts_before:
-                used[model] = (counts[0] - counts_before[0], counts[1] - counts_before[1], counts[2] - counts_before[2])
-        return self.total - total, used
-
-    async def settle(self, client: AsyncOpenAI) -> None:
-        """What the gateway says it charged for each call not yet settled, in place of the estimate. A record it does not have yet
-        stays an estimate: this is a correction, never a wait."""
-        pending, self.pending = self.pending, []
-        for request_id, estimate in pending:
-            charged: float | None
-            try:
-                record = await client.get(f"/generation?id={request_id}", cast_to=dict)
-                charged = float(record["data"]["total_cost"])
-            except Exception:  # noqa: BLE001  A missing record, a gateway without one, a slow one: the estimate stands.
-                charged = None
-            if charged is None:
-                continue
-            if estimate == 0.0 and self.unpriced:
-                self.unpriced -= 1
-            self.total += charged - estimate
+        input_price, output_price, cached_price = PRICES[model]
+        self.total += (prompt - cached) * input_price + cached * cached_price + completion * output_price
 
 
-async def chat(client: AsyncOpenAI, **request: Any) -> tuple[Any, str]:
-    """One chat completion, and the gateway's id of the request when the client gives the headers; an empty id otherwise."""
+# Scoring can run at the same time as a form. Only calls made for that form belong to its cost.
+_spend: ContextVar[Spend | None] = ContextVar("application_cost", default=None)
+
+
+@contextmanager
+def application_cost() -> Iterator[Spend]:
+    spend = Spend()
+    token = _spend.set(spend)
+    try:
+        yield spend
+    finally:
+        _spend.reset(token)
+
+
+def _price(model: str, response: Any) -> None:
+    if (spend := _spend.get()) is not None:
+        spend.note(model, getattr(response, "usage", None))
+
+
+async def chat(client: AsyncOpenAI, **request: Any) -> Any:
+    """One chat completion with storage disabled."""
     request.setdefault("reasoning_effort", REASONING_EFFORT)
-    raw =getattr(getattr(getattr(client, "chat", None), "completions", None), "with_raw_response", None)
-    if raw is None:
-        return await client.chat.completions.create(**request), ""
-    response = await raw.create(**request)
-    return response.parse(), str(response.headers.get("X-Orca-Request-Id", "") or "")
+    response = await client.chat.completions.create(**request, store=False)
+    _price(request["model"], response)
+    return response
 
 
 @dataclass
@@ -151,7 +105,7 @@ class _Turn:
         return {"role": "assistant", "responses_output": self.output}
 
 
-async def act(client: AsyncOpenAI, model: str, messages: list[Any], tools: list[dict[str, Any]]) -> tuple[Any, str]:
+async def act(client: AsyncOpenAI, model: str, messages: list[Any], tools: list[dict[str, Any]]) -> Any:
     """One turn of work with tools, as chat() returns it. GPT-6.x Sol calls tools only through the Responses API, so the chat
     messages go there and its answer comes back in the shape of a completion. A client without that API takes the chat one."""
     responses = getattr(client, "responses", None)
@@ -163,7 +117,7 @@ async def act(client: AsyncOpenAI, model: str, messages: list[Any], tools: list[
         input=_responses_input(messages),
         tools=[{**tool["function"], "type": "function", "strict": False} for tool in tools],
         reasoning={"effort": REASONING_EFFORT},
-        # Nothing kept at OpenAI between turns: the reasoning comes back encrypted and is sent with the next one.
+        # Carry encrypted reasoning into the next turn without a stored response.
         store=False,
         include=["reasoning.encrypted_content"],
     )
@@ -171,9 +125,13 @@ async def act(client: AsyncOpenAI, model: str, messages: list[Any], tools: list[
     turn = _Turn(response.output_text, calls or None, [item.model_dump(exclude_none=True) for item in response.output])
     usage = response.usage
     counted = usage and SimpleNamespace(
-        prompt_tokens=usage.input_tokens, completion_tokens=usage.output_tokens, prompt_tokens_details=SimpleNamespace(cached_tokens=usage.input_tokens_details.cached_tokens)
+        prompt_tokens=usage.input_tokens,
+        completion_tokens=usage.output_tokens,
+        prompt_tokens_details=getattr(usage, "input_tokens_details", None),
     )
-    return SimpleNamespace(usage=counted, choices=[SimpleNamespace(message=turn)]), ""
+    result = SimpleNamespace(usage=counted, choices=[SimpleNamespace(message=turn)])
+    _price(model, result)
+    return result
 
 
 def _responses_input(messages: list[Any]) -> list[dict[str, Any]]:
@@ -190,9 +148,6 @@ def _responses_input(messages: list[Any]) -> list[dict[str, Any]]:
         elif role == "user":
             items.append({"role": "user", "content": [{"type": "input_image", "image_url": part["image_url"]["url"]} for part in content]})
     return items
-
-
-SPEND = Spend()
 
 
 def money(cost: float) -> str:
@@ -269,8 +224,6 @@ REQUEST_ID = re.compile(r"\s*\(request id: [^)]*\)\s*$")
 KEY_SHAPE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
 # How much of an unexplained refusal a person is shown.
 REFUSAL_WORDS = 120
-# A code the service sends is sent on to the makers only when it looks like one.
-CODE_SHAPE = re.compile(r"[A-Za-z0-9_.\-]{1,60}")
 
 
 def reply(error: BaseException) -> tuple[str, str]:
@@ -318,16 +271,6 @@ def cause(error: BaseException) -> str:
     if "has no access to model" in message:
         return "model_not_allowed"
     return "refused_other"
-
-
-def error_name(error: BaseException) -> str:
-    """An error as the makers are told of it: its class, then the status and the service's code when it has them, such as
-    "APIStatusError 402 insufficient_user_quota". The class alone does not say which 4xx it was."""
-    name = type(error).__name__
-    if not isinstance(error, APIStatusError):
-        return name
-    code, _ = reply(error)
-    return " ".join([name, str(error.status_code), *([code] if CODE_SHAPE.fullmatch(code) else [])])
 
 
 def refusal_in_words(error: BaseException) -> str:
@@ -389,21 +332,20 @@ def make_client(config: Config) -> AsyncOpenAI:
     if not key:
         raise ConfigError(f"no model key: set {KEY_ENV} (create one at {KEY_URL})")
     # The SDK retries 429s and 5xx itself and honours Retry-After.
-    return AsyncOpenAI(base_url=DEFAULT_BASE_URL, api_key=key, max_retries=5, timeout=TIMEOUT)
+    return OpenAIClient(base_url=DEFAULT_BASE_URL, api_key=key, max_retries=5, timeout=TIMEOUT)
 
 
 async def structured(
     client: AsyncOpenAI, model: str, system: str, user: str, name: str, schema: dict[str, Any], effort: str = REASONING_EFFORT
 ) -> dict[str, Any]:
     """One answer that follows `schema`, thought over at `effort`. A reply that is not that JSON raises: nothing is guessed from it."""
-    response, request_id = await chat(
+    response = await chat(
         client,
         model=model,
         reasoning_effort=effort,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
         response_format={"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}},
     )
-    SPEND.note(model, getattr(response, "usage", None), request_id)
     content = response.choices[0].message.content
     if not content:
         raise ValueError(f"the model gave no {name}")

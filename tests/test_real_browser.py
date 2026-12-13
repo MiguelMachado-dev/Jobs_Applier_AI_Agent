@@ -191,12 +191,16 @@ def test_a_form_whose_send_control_is_in_a_shadow_root_reaches_ready_and_is_sent
     assert len(Site.posts) == 1
 
 
-def test_the_browser_starts_with_the_model_key_kept_out_of_its_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_browser_starts_without_the_model_key_and_with_data_reporting_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
 
     async def check() -> None:
         async with _server(tmp_path, tmp_path / "browser") as (session, _):
-            await _open_browser(session, tmp_path / "browser-profile")
+            profile = tmp_path / "browser-profile"
+            await _open_browser(session, profile)
+            prefs = (profile / "user.js").read_text(encoding="utf-8")
+            for name in ("datareporting.healthreport.uploadEnabled", "datareporting.policy.dataSubmissionEnabled", "datareporting.usage.uploadEnabled"):
+                assert f'user_pref("{name}", false);' in prefs
             assert not (await session.call_tool("browser_navigate", {"url": "about:blank"})).isError
 
     asyncio.run(check())

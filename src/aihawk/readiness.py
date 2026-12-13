@@ -1,9 +1,7 @@
 """Whether this computer can run AIHawk's browser, and if not, the one thing to do about each cause.
 
 One place answers it, for the start (before the person spends an evening choosing jobs), for the moment before a batch is sent,
-and for each application. The causes are named: the name goes to telemetry as the reason an application was not sent and as
-the step at the start, and never a path or a sentence. What the person is told is in plain words, without the names of the
-parts: the instruction is the thing to do.
+and for each application. Each cause has a message that explains what to do.
 
 The rule: a precondition, found before the browser is tried, is only what certainly prevents the launch: no browser for this
 computer (a Mac, or Linux that is not x86-64), no DISPLAY, libgtk-3 missing, the profile held by a live process. Everything else

@@ -6,11 +6,19 @@ Loading a resume rewrites this file, and the rewrite drops the comments you put 
 
 ## A trial that sends nothing
 
-With the environment variable `AIHAWK_DRY_RUN` set to anything, an application stops once the form is filled and the send control is found: the job is recorded as blocked, with a screenshot, and nothing reaches the employer. Every step the model took on the page is written to `data/trace.log`, with the account password hidden; `AIHAWK_TRACE` set alone writes that file for real applications too. For trying a site or a plugin with a test CV.
+Set `AIHAWK_DRY_RUN=1` to stop before AIHawk clicks the final send control. AIHawk marks the job as blocked and saves a screenshot. The browser still visits the site and fills in the form. Use a test CV to try a plugin.
+
+## Data and privacy
+
+The OpenAI fork creates no installation ID and collects no usage events. It disables data reporting in the Firefox sessions it starts. It no longer writes a log of browser actions, including during dry runs.
+
+AIHawk downloads job data from the configured database and checks job pages for availability. It sends OpenAI the content needed to plan searches, score jobs and fill forms, including your CV and relevant page content. Both API paths set `store=false`. Employers, mail providers and other sites you visit handle the requests they receive under their own policies.
+
+Your job history, screenshots, sign-ins, estimated costs and error logs stay in your AIHawk folder. Older versions may have left a file named `data/trace.log` there with private form content.
 
 ## What it costs
 
-AIHawk counts the tokens of every model call and prices them with OpenAI's list prices for the default models, kept in `PRICES` in `src/aihawk/llm.py`. The details of each application, on `s`, say what it cost. The forms and the search plan run at the reasoning effort in `REASONING_EFFORT` in `src/aihawk/config.py`, `high`; the score of each posting at `DECISION_REASONING_EFFORT`, `medium`. A model you set that is not in that list costs what OpenAI charges but is counted as unpriced: add it there.
+Press `s` to see the estimated cost of each application. AIHawk calculates it locally from the token usage in OpenAI's replies, including cached input. The estimate covers calls made for that form. It excludes search planning, job scoring and models without prices in `PRICES` in `src/aihawk/llm.py`. The default reasoning effort is `high` for forms and plans and `medium` for scoring.
 
 ## The accounts it made
 
@@ -18,7 +26,7 @@ A site that needs a candidate account, such as Workday, gets one made with your 
 
 ## Your answers
 
-What the forms are told about you beyond the CV (email, phone, location, links, and anything you add) lives in the `answers` table of `data/jobs.db`, the SQLite file in the AIHawk folder. Press `e`, then "Your answers", to see, change or add them; an answer you gave is kept when a new resume is read. `email` and `mail_provider` (gmail or outlook) are the mailbox AIHawk opens for you to sign in to, asked at the start, after the resume, once each time AIHawk opens until a mailbox is connected, and again from "Your mail" in Settings; a site's code can only be read from a mailbox you are signed in to. AIHawk makes an `account_password` the first time it starts and keeps it there: the one password it uses on job sites that need an account, such as Workday, so you can sign in to those sites yourself. It is kept sealed, encrypted with a key in `data/secret.key`, and shown plain under "Your answers". The `answers.yaml` of earlier versions is read once, brought into the table and renamed `answers.yaml.imported`.
+What the forms are told about you beyond the CV (email, phone, location, links, and anything you add) lives in the `answers` table of `data/jobs.db`, the SQLite file in the AIHawk folder. Press `e`, then "Your answers", to see, change or add them; an answer you gave is kept when a new resume is read. AIHawk stores your mailbox provider separately from the answers it shares with the model. Connect Gmail or Outlook at startup or in "Your mail" under Settings to let the browser read sign-in codes. AIHawk makes an `account_password` the first time it starts and keeps it there: the one password it uses on job sites that need an account, such as Workday, so you can sign in to those sites yourself. It is kept sealed, encrypted with a key in `data/secret.key`, and shown plain under "Your answers". The `answers.yaml` of earlier versions is read once, brought into the table and renamed `answers.yaml.imported`.
 
 | Key | Default | What it does |
 |---|---|---|

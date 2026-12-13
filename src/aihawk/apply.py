@@ -14,11 +14,10 @@ import os
 import re
 import sys
 import time
-from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -32,7 +31,7 @@ from openai import AsyncOpenAI
 
 from aihawk.config import DEFAULT_BASE_URL, DEFAULT_MODEL, DRY_RUN_ENV, KEY_ENV, dry_run
 from aihawk.database import Job
-from aihawk.llm import SPEND, act, not_answering, structured
+from aihawk.llm import act, not_answering, structured
 from aihawk.readiness import WHY_NOT_SENT as BLOCKER_WHY
 from aihawk.readiness import browser_blockers, cause_named
 from aihawk.store import Proof, safe_name
@@ -51,12 +50,8 @@ NOTE: ContextVar[Callable[[str], None] | None] = ContextVar("note", default=None
 # takes several pages.
 MAILBOX_VISITS = 2
 NO_CODE = "No code arrived in the mailbox."
-# Why a form stopped, in one word, as the model reports it in finish_form. The reasons are counted by telemetry.py, with the
-# stops the code makes itself, named below.
+# Why a form stopped, as the model reports it in finish_form.
 BLOCKED_BY = ("captcha", "login", "closed", "broken_page", "missing_info", "other")
-# The kind of field that stopped a form blocked by missing_info, from a fixed list, never the field's own text: telemetry.py counts
-# the kinds, so the makers can see what the forms ask for that the CV and the answers do not give.
-MISSING_KINDS = ("street_address", "id_number", "third_person", "qualification", "other")
 STUCK = "stuck"
 NO_CODE_REASON = "no_code"
 MAILBOX_SIGNED_OUT = "mailbox_signed_out"
@@ -106,8 +101,6 @@ def why_not_sent(reason: str) -> str:
 
 # What a form ends with when the mailbox it opened sent the browser to a sign-in page: the person signs in, and it is sent again.
 MAIL_NOT_SIGNED_IN = "The mailbox is not signed in."
-# Set in the environment, every step the model takes on a page is written to data/trace.log; a dry run always is.
-TRACE_ENV = "AIHAWK_TRACE"
 # The mailboxes a code can be read from: where each opens, and the host a signed-in one stays on (its sign-in page is elsewhere).
 MAILBOXES = {"gmail": ("https://mail.google.com/mail/u/0/", "mail.google.com"), "outlook": ("https://outlook.live.com/mail/", "outlook.live.com")}
 MAIL_DOMAINS = {
@@ -154,7 +147,7 @@ FINISH_TOOL = {
         "parameters": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["status", "blocked_by", "missing", "summary", "submit_selector", "submit_frame", "made_account"],
+            "required": ["status", "blocked_by", "summary", "submit_selector", "submit_frame", "made_account"],
             "properties": {
                 "status": {
                     "type": "string",
@@ -170,14 +163,6 @@ FINISH_TOOL = {
                     "(the page does not work), missing_info (a required identifying number, code or street address, a third "
                     "person's details, or a qualification, licence, clearance or past employer that neither the CV nor the answers "
                     "give: anything else is worked out, never this), other.",
-                },
-                "missing": {
-                    "type": "string",
-                    "enum": ["none", *MISSING_KINDS],
-                    "description": "none unless blocked_by is missing_info; then the kind of the field that stopped the form: "
-                    "street_address; id_number (national ID, tax code, passport, licence or certificate number); third_person "
-                    "(a reference's name or contact); qualification (a qualification, licence, clearance or past employer the "
-                    "candidate does not claim); other (anything else).",
                 },
                 "summary": {"type": "string", "description": "What you wrote in each field, or why you are blocked."},
                 "submit_selector": {"type": "string", "description": "CSS selector of the control that sends the form; empty unless ready."},
@@ -291,8 +276,6 @@ class Outcome:
     made_account: bool = False
     # Why it did not go through, in one word (BLOCKED_BY, or one of the stops the code makes); empty when it did.
     reason: str = ""
-    # How many turns the model took on the form.
-    steps: int = 0
     # The fields the page's own validation refused, each with its message, when the form stayed as it was after the click for
     # that reason: the form goes back to the model once with them.
     invalid: str = ""
@@ -300,11 +283,6 @@ class Outcome:
     # not be read) and the page it reached, as _page reads them. The form goes back to the model for that step, and the pages
     # tell run_on_page whether the application is getting anywhere. Never set on the outcome run_on_page returns.
     next_step: tuple[dict[str, str] | None, dict[str, str]] | None = None
-    # When the watch stopped the run for going round in circles: how (repeat | judge), at which turn, and the count of each tool
-    # name in its last calls. For the makers, with nothing of the person, the job or the page: see _Watch._stopped.
-    stuck: dict[str, Any] | None = None
-    # When it was blocked for missing_info: the kind of field that stopped it (MISSING_KINDS); empty otherwise.
-    missing: str = ""
 
     @property
     def needs_mail(self) -> bool:
@@ -334,25 +312,13 @@ class SendControl:
 
 @dataclass(frozen=True)
 class Report:
-    """How the model's work on a form ended: what finish_form said, or why the code ended it first, and the turns it took."""
+    """How the model's work on a form ended: what finish_form said, or why the code ended it first."""
 
     status: str  # ready | blocked
     summary: str
     send: SendControl = SendControl()
     blocked_by: str = ""
     made_account: bool = False
-    steps: int = 0
-    stuck: dict[str, Any] | None = None
-    # When blocked by missing_info: the kind of field that stopped the form (MISSING_KINDS); empty otherwise.
-    missing: str = ""
-
-
-def _missing_kind(blocked_by: str, said: object) -> str:
-    """The kind of field behind a missing_info stop, taken from the model's word only when it is one of MISSING_KINDS (the
-    tool does not hold it to the list), else other; empty for any other stop."""
-    if blocked_by != "missing_info":
-        return ""
-    return said if isinstance(said, str) and said in MISSING_KINDS else "other"
 
 
 def instructions(guidance: str, page_rules: str = "") -> str:
@@ -436,9 +402,9 @@ def _trim_readings(messages: list[Any]) -> None:
         message["content"] = message["content"][:READING_HEAD] + EARLIER_READING
 
 
-def _blocked(summary: str, reason: str, steps: int, stuck: dict[str, Any] | None = None) -> Report:
+def _blocked(summary: str, reason: str) -> Report:
     """A run that ends before the form is ready, as finish_form would report it, with why in one word."""
-    return Report("blocked", summary, blocked_by=reason, steps=steps, stuck=stuck)
+    return Report("blocked", summary, blocked_by=reason)
 
 
 def judge_model(client_base_url: object, model: str) -> str:
@@ -449,12 +415,6 @@ def judge_model(client_base_url: object, model: str) -> str:
     one known to exist, judges."""
     host = urlsplit(str(client_base_url)).hostname
     return DEFAULT_MODEL if host and host == urlsplit(DEFAULT_BASE_URL).hostname else model
-
-
-def _tool_name(name: str) -> str:
-    """A tool's name as it may be counted for the makers: only the browser server's own kind of name, since a model can call
-    anything, and a name it made up could hold what it should not."""
-    return name if name == "finish_form" or re.fullmatch(r"browser_[a-z0-9_]{1,40}", name) else "other"
 
 
 @dataclass
@@ -472,8 +432,6 @@ class _Watch:
         self.calls: list[_Call] = []
         self.idle = self.turns = self.visits = 0
         self.warned = self.in_mailbox = False
-        # Where a run that this watch stopped went round in circles, for the makers: see _stopped.
-        self.stuck: dict[str, Any] | None = None
 
     def talked(self) -> str:
         """A reply with no tool call; why the run ends, or ""."""
@@ -507,20 +465,12 @@ class _Watch:
                 return cycle
         return 0
 
-    def _stopped(self, by: str) -> None:
-        """Notes how the run was stopped, `by` the exact repeat, the judge, or idle (IDLE_STOP answers with no tool call in a
-        row), with the turn and how many calls of each tool the last LOOP_CHECK_CALLS were. Tool names only: no argument, selector, value or answer, and nothing from a page."""
-        counts = Counter(_tool_name(call.name) for call in self.calls[-LOOP_CHECK_CALLS:])
-        self.stuck = {"by": by, "turn": self.turns, "calls": dict(counts.most_common())}
-
     async def after(self, client: AsyncOpenAI, model: str) -> tuple[str, str]:
         """At the end of a turn: why the run ends, and what the model is told; each "" when there is nothing."""
         if cycle := self._repeats(LOOP_STOP):
-            self._stopped("repeat")
             calls = ", ".join(call.name for call in self.calls[-cycle:])
             return f"Stopped going round in circles: {calls}, the same {cycle} call(s) {LOOP_STOP} times in a row with the same results.", ""
         if self.turns >= LOOP_CHECK_AFTER and (self.turns - LOOP_CHECK_AFTER) % LOOP_CHECK_EVERY == 0 and (why := await self._stuck(client, model)):
-            self._stopped("judge")
             return f"Stopped going round in circles: {why}", ""
         cycle = self._repeats(LOOP_WARN)
         warning = "" if self.warned or not cycle else (
@@ -563,14 +513,12 @@ async def fill_form(session: Browser, tools: list[dict[str, Any]], client: Async
     messages: list[Any] = [{"role": "system", "content": instructions(guidance, page_rules)}, {"role": "user", "content": brief}]
     watch = _Watch()
     while True:
-        response, request_id = await patiently(lambda: act(client, model, messages, [*tools, FINISH_TOOL]))
-        SPEND.note(model, getattr(response, "usage", None), request_id)
+        response = await patiently(lambda: act(client, model, messages, [*tools, FINISH_TOOL]))
         message = response.choices[0].message
         messages.append(message.model_dump(exclude_none=True))
         if not message.tool_calls:
             if why := watch.talked():
-                watch._stopped("idle")
-                return _blocked(why, STUCK, watch.turns, watch.stuck)
+                return _blocked(why, STUCK)
             messages.append({"role": "user", "content": "Use the tools, and end with finish_form."})
             continue
         watch.turn()
@@ -590,16 +538,15 @@ async def fill_form(session: Browser, tools: list[dict[str, Any]], client: Async
                     continue
                 return Report(
                     str(arguments.get("status", "")), str(arguments.get("summary", "")), send,
-                    str(arguments.get("blocked_by") or ""), bool(arguments.get("made_account")), watch.turns,
-                    missing=_missing_kind(str(arguments.get("blocked_by") or ""), arguments.get("missing")),
+                    str(arguments.get("blocked_by") or ""), bool(arguments.get("made_account")),
                 )
             # The plugins say two visits to the mailbox; the code holds the model to it, whatever it reasons.
             if name == "browser_navigate" and watch.one_visit_too_many(str(arguments.get("url", ""))):
-                return _blocked(NO_CODE, NO_CODE_REASON, watch.turns)
+                return _blocked(NO_CODE, NO_CODE_REASON)
             result = await session.call_tool(name, arguments)
             if name == "browser_navigate" and watch.in_mailbox and not _is_mailbox(await _address_now(session)):
                 # The mailbox sent the browser to its sign-in page: that is the person's to do, once.
-                return _blocked(MAIL_NOT_SIGNED_IN, MAILBOX_SIGNED_OUT, watch.turns)
+                return _blocked(MAIL_NOT_SIGNED_IN, MAILBOX_SIGNED_OUT)
             pictures = _images(result)
             seen += pictures
             messages.append({"role": "tool", "tool_call_id": call.id, "content": tool_text(result) or "Done: what it shows comes next."})
@@ -607,7 +554,7 @@ async def fill_form(session: Browser, tools: list[dict[str, Any]], client: Async
         _trim_readings(messages)
         why, warning = await watch.after(client, model)
         if why:
-            return _blocked(why, STUCK, watch.turns, watch.stuck)
+            return _blocked(why, STUCK)
         if warning:
             messages.append({"role": "user", "content": warning})
         if seen:
@@ -731,6 +678,10 @@ async def submit_and_verify(session: Browser, client: AsyncOpenAI, model: str, s
     return Outcome("unconfirmed", f"{summary}\nClicked, not confirmed by the page: {verdict['evidence']}", proof=proof)
 
 
+def _typing_timeout(total: int | None) -> float:
+    return min(TYPING_MAX_S, total * TYPING_S_PER_CHAR + TYPING_MARGIN_S) if total else TYPING_MAX_S
+
+
 def _typing(result: Any) -> dict[str, Any] | None:
     """The browser server's structured account of its typing in this answer, or None when the answer has none."""
     structured = getattr(result, "structuredContent", None)
@@ -748,11 +699,10 @@ class _Patient:
     """The browser as every caller sees it: a call returns when the browser has finished what it was asked. The server answers
     a typing too long for one call early, and refuses actions until it ends (the invisible-playwright-mcp's `typing` state, in
     structuredContent). That wait is here, not left to the model, which polled and was stopped as stuck. The polls are not seen
-    by the model, nor counted by the watch; `on_wait` tells the trace, one line at each end."""
+    by the model or counted by the watch."""
 
     def __init__(self, session: Browser) -> None:
         self.session = session
-        self.on_wait: Callable[[str], None] = lambda line: None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.session, name)
@@ -779,10 +729,8 @@ class _Patient:
 
     async def _until_ended(self, state: dict[str, Any], arguments: dict[str, Any] | None) -> tuple[bool, Any]:
         """Whether the typing ended, and the last status: the one that says so, or the one at the ceiling or that could not be read."""
-        total = state.get("total")
-        ceiling = min(TYPING_MAX_S, total * TYPING_S_PER_CHAR + TYPING_MARGIN_S) if total else TYPING_MAX_S
+        ceiling = _typing_timeout(state.get("total"))
         started = time.monotonic()
-        self.on_wait(f"typing into {state.get('selector')}: waiting for the browser, at most {ceiling:.0f}s")
         while True:
             status = await self.session.call_tool("browser_status", self._which(arguments))
             now = _typing(status)
@@ -790,7 +738,6 @@ class _Patient:
             if ended or now is None or time.monotonic() - started >= ceiling:
                 break
             await asyncio.sleep(TYPING_POLL_S)
-        self.on_wait(f"typing: {'ended' if ended else 'status unreadable' if now is None else 'not ended at the ceiling'} after {time.monotonic() - started:.0f}s")
         return ended, status
 
     @staticmethod
@@ -805,37 +752,6 @@ class _Patient:
         if state.get("kept") is None or state.get("total") is None:
             return f"The browser has finished typing {into}but could not read the field back."
         return f"The browser has finished typing {into}: {state['kept']} of {state['total']} characters are in the field."
-
-
-class _Traced:
-    """The browser with every call written to a file: what a dry run is for, to see what the model did on a site."""
-
-    def __init__(self, session: Browser, path: Path, secrets: tuple[str, ...]) -> None:
-        self.session, self.path, self.secrets = session, path, tuple(secret for secret in secrets if secret)
-        self.started = time.monotonic()
-        if isinstance(session, _Patient):
-            session.on_wait = self.note
-
-    def _hide(self, text: str) -> str:
-        for secret in self.secrets:
-            text = text.replace(secret, "(hidden)")
-        return text
-
-    def note(self, line: str) -> None:
-        with self.path.open("a", encoding="utf-8") as out:
-            out.write(f"[{time.monotonic() - self.started:6.0f}s] {self._hide(line)}\n")
-
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-        self.note(f"-> {name} {json.dumps(arguments or {}, ensure_ascii=False)[:300]}")
-        result = await self.session.call_tool(name, arguments)
-        text = " ".join(tool_text(result).split())[:300]
-        self.note(f"<- {'ERROR ' if result.isError else ''}{text}")
-        return result
-
-
-def _secrets_in(answers: str) -> tuple[str, ...]:
-    """The values a trace must not show: the account password among the answers."""
-    return tuple(line.split(":", 1)[1].strip() for line in answers.splitlines() if line.startswith("account_password:"))
 
 
 async def run_on_page(
@@ -857,24 +773,16 @@ async def run_on_page(
         f"{_account_line(job, account)}\n\nThe CV:\n{cv_text}\n\nThe answers:\n{answers}"
     )
     trial = dry_run()
-    tracing = trial or bool(os.environ.get(TRACE_ENV, "").strip())
-    if tracing:
-        # A trial is for looking: every step goes to a file beside the proofs, and the password never does.
-        traced = _Traced(session, shot.parent.parent / "trace.log", _secrets_in(answers))
-        traced.note(f"== {job.company}: {job.title} at {job.apply_url}{' (dry run)' if trial else ''}")
-        session = traced
     report = await fill_form(session, tools, client, model, brief, guidance, page_rules)
-    if tracing:
-        traced.note(f"== finish_form: {json.dumps(asdict(report), ensure_ascii=False)[:500]}")
     if report.status != "ready" or not report.send.selector:
         reason = "other" if report.blocked_by in ("", "none") else report.blocked_by
-        return Outcome("blocked", report.summary, made_account=report.made_account, reason=reason, steps=report.steps, stuck=report.stuck, missing=report.missing)
+        return Outcome("blocked", report.summary, made_account=report.made_account, reason=reason)
     if trial:
         # A trial of the flow: the form is filled and the send control named, and nothing leaves for the employer.
         url, screenshot = await _where(session, shot)
         proof = Proof("", url, "", "", "", screenshot)
         summary = f"Dry run ({DRY_RUN_ENV} is set): filled, send control {report.send.selector} found, nothing sent.\n{report.summary}"
-        return Outcome("blocked", summary, proof, made_account=report.made_account, reason=DRY_RUN, steps=report.steps)
+        return Outcome("blocked", summary, proof, made_account=report.made_account, reason=DRY_RUN)
     sent = await submit_and_verify(session, client, model, report.send, report.summary, guidance, shot)
     # While the page wants more, the model gets another turn on the form and the control it names is clicked again: when the page's
     # own validation refused fields (once for the application), or when the click only brought the next step. A next step has to
@@ -889,22 +797,18 @@ async def run_on_page(
                 "details, or a qualification, licence, clearance or past employer that the CV and the answers do not give ends the form "
                 "as blocked, with that field named; any other field is worked out."
             )
-            note = "finish_form again"
         elif sent.next_step and sent.next_step[1] not in reached:
             reached += [page for page in sent.next_step if page is not None and page not in reached]
             more = f"{brief}\n\nThe application moved on to its next step: fill it, then call finish_form with that step's control."
-            note = "finish_form for the next step"
         else:
             break
         again = await fill_form(session, tools, client, model, more, guidance, page_rules)
-        report = replace(again, steps=report.steps + again.steps, made_account=report.made_account or again.made_account)
-        if tracing:
-            traced.note(f"== {note}: {json.dumps(asdict(report), ensure_ascii=False)[:500]}")
+        report = replace(again, made_account=report.made_account or again.made_account)
         if report.status != "ready" or not report.send.selector:
             reason = "other" if report.blocked_by in ("", "none") else report.blocked_by
-            return replace(sent, status="blocked", summary=report.summary, reason=reason, made_account=report.made_account, steps=report.steps, invalid="", next_step=None, stuck=report.stuck, missing=report.missing)
+            return replace(sent, status="blocked", summary=report.summary, reason=reason, made_account=report.made_account, invalid="", next_step=None)
         sent = await submit_and_verify(session, client, model, report.send, report.summary, guidance, shot)
-    return replace(sent, made_account=report.made_account, steps=report.steps, invalid="", next_step=None)
+    return replace(sent, made_account=report.made_account, invalid="", next_step=None)
 
 
 def getting_the_browser(answer: str) -> str:
@@ -953,7 +857,7 @@ async def patiently(call: Callable[[], Awaitable[Any]]) -> Any:
 
 
 class BrowserDidNotOpen(RuntimeError):
-    """The browser could not be opened. `reason` is the short name telemetry counts and the list of applications turns into
+    """The browser could not be opened. `reason` is the short name the list of applications turns into
     words (BROWSER_DID_NOT_OPEN, BROWSER_NOT_READY); the message keeps the server's own text, which goes to errors.log and
     nowhere else: it can hold paths on the person's computer."""
 
@@ -1002,7 +906,7 @@ def server_parameters(upload_dir: Path, home: Path) -> StdioServerParameters:
         # The person sees the window: what is done in their name happens in front of them.
         "STEALTHFOX_HEADLESS": "0",
     }
-    return StdioServerParameters(command=sys.executable, args=["-m", "invisible_playwright_mcp"], env=environment)
+    return StdioServerParameters(command=sys.executable, args=["-m", "aihawk.browser"], env=environment)
 
 
 @asynccontextmanager

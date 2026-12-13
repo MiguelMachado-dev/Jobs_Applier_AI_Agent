@@ -116,7 +116,7 @@ Put your file in `~/.aihawk/plugins/` (on Windows, `%USERPROFILE%\.aihawk\plugin
 
 AIHawk fills a form only after your yes, and that yes sends it. So do not test a plugin on a live posting unless you mean to apply. Test it in one of these ways:
 
-- **A dry run on a real posting.** Set `AIHAWK_DRY_RUN` in the environment. The form is filled and the send control is named, and nothing is sent: the job is recorded as blocked, with a screenshot, and every step the model took goes to `data/trace.log`.
+- **A dry run on a real posting.** Set `AIHAWK_DRY_RUN` in the environment. AIHawk fills the form, stops before its final click and saves a screenshot. Check the blocked job in the application list. Use a test CV because the site can save field values as you type.
 - **Unit tests.** `tests/test_plugins.py` shows how a plugin is checked: `fill_form` runs against `ScriptedModel` and `ScriptedBrowser` from `tests/fakes.py`, with no network and no send. Run `pytest -m "not browser"`.
 - **A local page.** `tests/test_real_browser.py` serves a form from `127.0.0.1` and runs the real browser on it. Copy a site's form structure into such a page to check the selectors, with `pytest -m browser`.
 - **The batch screen.** If you select a job and press `a` by mistake, Esc at the confirmation sends nothing and says "Nothing was sent."

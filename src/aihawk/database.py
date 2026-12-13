@@ -61,14 +61,15 @@ def posting_keys(urls: list[str]) -> list[str]:
 
 
 def unreachable() -> str:
-    """What a database that cannot be downloaded says: in plain words, and what to do. The error's own text is for the makers."""
+    """Show how to retry a failed download."""
     return "Cannot reach the job list. Check your internet connection, then start AIHawk again."
 
 
 def load_manifest(location: str) -> dict[str, Any]:
     try:
         if location.startswith(("http://", "https://")):
-            with urllib.request.urlopen(location, timeout=60) as response:
+            request = urllib.request.Request(location, headers={"User-Agent": "AIHawk"})
+            with urllib.request.urlopen(request, timeout=60) as response:
                 return json.load(response)
         return json.loads(Path(location).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as error:

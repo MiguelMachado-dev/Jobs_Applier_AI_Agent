@@ -1,5 +1,4 @@
-"""What went wrong that nobody foresaw, kept for the person to send to the makers: the screen says only that something did,
-and the details, with the time and the traceback, are in `errors.log` in the workspace's data folder."""
+"""Local diagnostics for unexpected errors. The traceback stays in the workspace's data folder."""
 
 from __future__ import annotations
 
@@ -11,9 +10,9 @@ from pathlib import Path
 from aihawk.llm import explain, known
 
 LOG = "errors.log"
-# The file is kept under this many bytes by dropping the oldest entries: it is something a person attaches to a message.
+# Drop the oldest entries to keep the file under this many bytes.
 LIMIT = 200_000
-# Anything that looks like a key is masked: the log is sent to other people.
+# Mask anything that looks like an API key.
 KEY = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
 
 # Where the log is written, and the keys that are not shaped like one; set once by the session of this workspace.

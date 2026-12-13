@@ -28,7 +28,6 @@ from urllib.parse import urlsplit
 import httpx
 
 from aihawk.apply import site_of
-from aihawk.telemetry import vendor_of
 
 OPEN, CLOSED, UNCLEAR = "open", "closed", "unclear"
 
@@ -132,6 +131,25 @@ def _workday_error(text: str) -> str:
     except ValueError:
         return ""
     return str(body.get("errorCode", "")) if isinstance(body, dict) else ""
+
+
+# Only vendors with a check below need to be distinguished. A posting and its form on
+# different hosts of the same vendor only need one check.
+VENDORS = {
+    "myworkdayjobs.com": "workday",
+    "myworkdaysite.com": "workday",
+    "lever.co": "lever",
+    "ashbyhq.com": "ashby",
+    "greenhouse.io": "greenhouse",
+    "workable.com": "workable",
+    "bamboohr.com": "bamboohr",
+    "paylocity.com": "paylocity",
+}
+
+
+def vendor_of(host: str) -> str:
+    host = host.lower()
+    return next((vendor for domain, vendor in VENDORS.items() if host == domain or host.endswith("." + domain)), "other")
 
 
 def plan(url: str) -> tuple[str, str] | None:

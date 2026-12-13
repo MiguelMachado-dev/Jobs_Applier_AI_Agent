@@ -243,8 +243,7 @@ def test_a_model_that_only_talks_is_stopped() -> None:
     model = ScriptedModel("thinking", "still thinking", "nearly")
     report = asyncio.run(fill_form(ScriptedBrowser(), [], model, "m", "brief"))  # type: ignore[arg-type]
     assert report.status == "blocked" and "without using the tools" in report.summary
-    # Where it stopped goes to the makers as for the other stops: idle, at turn 0, with no call made.
-    assert report.blocked_by == "stuck" and report.stuck == {"by": "idle", "turn": 0, "calls": {}}
+    assert report.blocked_by == "stuck"
 
 
 def test_waiting_for_a_code_that_never_comes_ends_at_the_fifth_look_with_nothing_new() -> None:
@@ -279,7 +278,7 @@ WEAK = "qwen2.5-coder-14b-instruct"
         ("", WEAK),
     ],
 )
-def test_the_judge_is_the_default_model_on_orcarouter_and_the_persons_model_anywhere_else(base_url: str, judge: str) -> None:
+def test_the_judge_is_the_default_model_on_openai_and_the_persons_model_anywhere_else(base_url: str, judge: str) -> None:
     assert judge_model(base_url, WEAK) == judge
 
 
@@ -294,7 +293,7 @@ def _judged_run(base_url: str | None) -> ScriptedModel:
     return model
 
 
-def test_the_loop_check_asks_the_default_model_when_the_client_is_on_orcarouter(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_loop_check_asks_the_default_model_when_the_client_is_on_openai(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(apply_module, "LOOP_CHECK_AFTER", 2)
     model = _judged_run(DEFAULT_BASE_URL + "/")
     # The turns that fill the form use the person's model; only the check is asked of the default one.
@@ -312,11 +311,10 @@ def test_a_run_stopped_for_the_exact_repeat_says_so_with_the_tool_names_and_noth
     steps = [[tool_call("browser_fill", selector="#email", value=email)] for _ in range(LOOP_STOP)]
     report = asyncio.run(fill_form(ScriptedBrowser(), [], ScriptedModel(*steps), "m", "brief"))  # type: ignore[arg-type]
     assert report.blocked_by == apply_module.STUCK
-    assert report.stuck == {"by": "repeat", "turn": LOOP_STOP, "calls": {"browser_fill": LOOP_STOP}}
-    assert email not in json.dumps(report.stuck)
+    assert "browser_fill" in report.summary and email not in report.summary
 
 
-def test_a_run_stopped_by_the_judge_says_so_with_the_count_of_each_tool_in_its_last_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_run_stopped_by_the_judge_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(apply_module, "LOOP_CHECK_AFTER", 4)
     monkeypatch.setattr(apply_module, "LOOP_CHECK_CALLS", 3)
     email = "ada.rossi@example.test"
@@ -325,27 +323,18 @@ def test_a_run_stopped_by_the_judge_says_so_with_the_count_of_each_tool_in_its_l
         [tool_call("browser_press_key", key="ArrowDown")],
         [tool_call("browser_click", selector="#a")],
         [tool_call("browser_fill", selector="#email", value=email)],
-        # A name a model made up is counted as "other": it could hold anything.
-        [tool_call(f"fill {email}", value=email)],
+        [tool_call("browser_click", selector="#next")],
         verdict,
     ]
     report = asyncio.run(fill_form(_MovingList(), [], ScriptedModel(*steps), "m", "brief"))  # type: ignore[arg-type]
     assert report.blocked_by == apply_module.STUCK
-    # Only the last three calls are counted: the key press before them is not.
-    assert report.stuck == {"by": "judge", "turn": 4, "calls": {"browser_click": 1, "browser_fill": 1, "other": 1}}
-    assert email not in json.dumps(report.stuck)
-
-
-def test_a_form_that_ends_without_going_round_in_circles_carries_no_stuck_note(tmp_path: Path) -> None:
-    outcome = run(ScriptedModel(ready(), VERIFIED), ScriptedBrowser({"#send": SUBMIT}), tmp_path / "proof.png")
-    assert outcome.status == "submitted" and outcome.stuck is None
+    assert "fills the same fields again" in report.summary
 
 
 def test_a_stuck_run_reaches_the_outcome(tmp_path: Path) -> None:
     steps = [[tool_call("browser_press_key", key="End")] for _ in range(LOOP_STOP)]
     outcome = run(ScriptedModel(*steps), ScriptedBrowser(), tmp_path / "proof.png")
     assert outcome.status == "blocked" and outcome.reason == apply_module.STUCK
-    assert outcome.stuck == {"by": "repeat", "turn": LOOP_STOP, "calls": {"browser_press_key": LOOP_STOP}}
 
 
 class SignedOutMailbox(ScriptedBrowser):
@@ -665,9 +654,7 @@ def test_a_dry_run_fills_the_form_names_the_send_control_and_sends_nothing(tmp_p
     assert outcome.summary.startswith("Dry run (AIHAWK_DRY_RUN is set): filled, send control #send found, nothing sent.")
     assert not browser.clicks()
     assert outcome.proof.url == "https://u/apply"
-    # Every step is written beside the proofs, and the password never is.
-    trace = (tmp_path / "trace.log").read_text(encoding="utf-8")
-    assert "== Acme: Engineer at https://u/apply" in trace and "== finish_form:" in trace and "Secret!9x" not in trace
+    assert not (tmp_path / "trace.log").exists()
 
 
 @pytest.mark.parametrize(
@@ -733,7 +720,7 @@ def test_the_third_arrival_at_the_mailbox_ends_the_form_blocked(tmp_path: Path) 
         ready(),
     )
     report = asyncio.run(fill_form(browser, [], model, "m", "the brief"))  # type: ignore[arg-type]
-    assert report == Report("blocked", apply_module.NO_CODE, blocked_by=apply_module.NO_CODE_REASON, steps=5)
+    assert report == Report("blocked", apply_module.NO_CODE, blocked_by=apply_module.NO_CODE_REASON)
     assert mailbox_pages(browser) == 2
 
 
@@ -1135,7 +1122,7 @@ def test_a_form_the_page_refuses_again_or_cannot_be_fixed_is_said_to_be_refused_
     # Fixed by a model that types nothing: the same page refuses again, and the application says it was refused, with the field.
     outcome = run(ScriptedModel(ready(), UNCHANGED, ready(), UNCHANGED), HoldsBack(NAME_WANTED), tmp_path / "proof.png")
     assert (outcome.status, outcome.reason) == ("refused", "refused_by_form")
-    assert outcome.summary == "the form refused it: Name (Please fill out this field)" and outcome.steps == 2
+    assert outcome.summary == "the form refused it: Name (Please fill out this field)"
 
 
 ICIMS = ["#icims_content_iframe"]
@@ -1293,7 +1280,7 @@ def test_a_next_step_goes_back_to_the_model_and_the_second_clicks_confirmation_m
     assert outcome.status == "submitted" and outcome.reason == ""
     assert browser.clicks() == ["#send", "#next"]
     # Steps add up over the rounds, and an account made in the first one is still made.
-    assert outcome.steps == 2 and outcome.made_account is True and outcome.next_step is None
+    assert outcome.made_account is True and outcome.next_step is None
     # The second turn's brief is the original one, then that the application moved on.
     brief = model.requests[2]["messages"][1]["content"]
     assert brief.startswith("The form: https://u/apply") and "moved on to its next step" in brief and "finish_form" in brief
@@ -1311,7 +1298,7 @@ def test_a_site_that_goes_round_its_steps_ends_as_unconfirmed_when_a_page_comes_
     browser = InSteps(STEP_ONE, STEP_TWO, STEP_ONE)
     model = ScriptedModel(ready(), NEXT, ready("#next"), NEXT)
     outcome = run(model, browser, tmp_path / "proof.png")
-    assert outcome.status == "unconfirmed" and outcome.steps == 2 and outcome.next_step is None
+    assert outcome.status == "unconfirmed" and outcome.next_step is None
     assert browser.clicks() == ["#send", "#next"] and not model.steps
     # A longer way round is still caught: no number of rounds is fixed, a page seen before is what ends it.
     third = {"url": "https://u/apply", "text": "Step 3 of 3: review"}
@@ -1322,16 +1309,16 @@ def test_a_site_that_goes_round_its_steps_ends_as_unconfirmed_when_a_page_comes_
 
 
 def test_a_blocked_report_in_a_later_step_ends_as_blocked_with_what_it_missed(tmp_path: Path) -> None:
-    blocked = [tool_call("finish_form", status="blocked", blocked_by="missing_info", missing="id_number", summary="asks a passport number")]
+    blocked = [tool_call("finish_form", status="blocked", blocked_by="missing_info", summary="asks a passport number")]
     outcome = run(ScriptedModel(ready(), NEXT, blocked), InSteps(STEP_ONE, STEP_TWO), tmp_path / "proof.png")
-    assert (outcome.status, outcome.reason, outcome.missing, outcome.steps) == ("blocked", "missing_info", "id_number", 2)
+    assert (outcome.status, outcome.reason, outcome.summary) == ("blocked", "missing_info", "asks a passport number")
 
 
 def test_the_refusal_retry_happens_once_and_a_second_refusal_ends_refused_with_no_third_turn(tmp_path: Path) -> None:
     browser = HoldsBack(NAME_WANTED)
     model = ScriptedModel(ready(), UNCHANGED, ready(), UNCHANGED, ready())
     outcome = run(model, browser, tmp_path / "proof.png")
-    assert (outcome.status, outcome.reason, outcome.steps) == ("refused", "refused_by_form", 2)
+    assert (outcome.status, outcome.reason) == ("refused", "refused_by_form")
     assert browser.clicks() == ["#send", "#send"] and len(model.steps) == 1
 
 
@@ -1343,39 +1330,10 @@ def test_the_frame_of_the_new_rounds_control_is_the_one_its_click_is_made_in(tmp
     assert framed(browser, "browser_click") == [{"selector": "#send", "frame": ICIMS}, {"selector": "#next", "frame": after}]
 
 
-@pytest.mark.parametrize(
-    ("blocked_by", "said", "kind"),
-    [
-        ("missing_info", "id_number", "id_number"),
-        ("missing_info", "street_address", "street_address"),
-        ("missing_info", "Passport 123 for Ada Rossi", "other"),  # a free string from the model never goes through
-        ("missing_info", "none", "other"),
-        ("missing_info", "", "other"),
-        ("missing_info", None, "other"),
-        ("captcha", "id_number", ""),
-        ("none", "id_number", ""),
-    ],
-)
-def test_a_form_blocked_for_missing_info_says_the_kind_of_field_from_the_fixed_list_and_no_other_stop_does(
-    blocked_by: str, said: Any, kind: str, tmp_path: Path
-) -> None:
-    arguments: dict[str, Any] = {"status": "blocked", "blocked_by": blocked_by, "summary": "stopped", "submit_selector": ""}
-    if said is not None:
-        arguments["missing"] = said
-    outcome = run(ScriptedModel([tool_call("finish_form", **arguments)]), ScriptedBrowser(), tmp_path / "proof.png")
-    assert (outcome.status, outcome.reason, outcome.missing) == ("blocked", blocked_by if blocked_by != "none" else "other", kind)
-
-
-def test_the_kind_of_field_is_asked_for_by_finish_form_from_the_same_list_the_code_checks() -> None:
+def test_finish_form_only_asks_for_the_blocker_and_summary_when_information_is_missing() -> None:
     parameters = apply_module.FINISH_TOOL["function"]["parameters"]
-    assert "missing" in parameters["required"]
-    assert parameters["properties"]["missing"]["enum"] == ["none", *apply_module.MISSING_KINDS]
-
-
-def test_a_form_the_page_refuses_and_the_model_then_blocks_for_missing_info_keeps_the_kind(tmp_path: Path) -> None:
-    blocked = [tool_call("finish_form", status="blocked", blocked_by="missing_info", missing="third_person", summary="a reference", submit_selector="")]
-    outcome = run(ScriptedModel(ready(), UNCHANGED, blocked), HoldsBack(NAME_WANTED), tmp_path / "proof.png")
-    assert (outcome.reason, outcome.missing) == ("missing_info", "third_person")
+    assert "missing_info" in parameters["properties"]["blocked_by"]["enum"]
+    assert "missing" not in parameters["properties"] and "missing" not in parameters["required"]
 
 
 def test_a_page_that_moved_on_is_never_taken_for_a_refusal_and_never_sent_again(tmp_path: Path) -> None:
@@ -1475,12 +1433,9 @@ def test_the_wait_ends_at_its_ceiling_with_the_servers_last_status_as_it_is(monk
 
 
 def test_the_ceiling_is_the_characters_at_a_slow_pace_and_a_margin_and_never_more_than_the_cap() -> None:
-    patient = apply_module._Patient(Server(browser_status=[served("done", TYPED)]))  # type: ignore[arg-type]
-    told: list[str] = []
-    patient.on_wait = told.append
-    asyncio.run(patient._until_ended({**TYPING, "total": 100}, None))
-    asyncio.run(patient._until_ended({**TYPING, "total": 5000}, None))
-    assert "at most 110s" in told[0] and f"at most {apply_module.TYPING_MAX_S:.0f}s" in told[2]
+    assert apply_module._typing_timeout(100) == 110
+    assert apply_module._typing_timeout(5000) == apply_module.TYPING_MAX_S
+    assert apply_module._typing_timeout(None) == apply_module.TYPING_MAX_S
 
 
 @pytest.mark.usefixtures("no_pause")
@@ -1506,14 +1461,3 @@ def test_a_server_that_gives_no_typing_state_is_left_alone() -> None:
     server = Server(browser_type=[plain])
     assert asyncio.run(apply_module._Patient(server).call_tool("browser_type", {}))  is plain  # type: ignore[arg-type]
     assert server.named("browser_status") == 0
-
-
-@pytest.mark.usefixtures("no_pause")
-def test_the_trace_says_the_wait_in_two_lines_and_not_every_poll(tmp_path: Path) -> None:
-    server = Server(browser_type=[served("still typing", TYPING)], browser_status=[served("t", TYPING), served("t", TYPING), served("f", TYPED)])
-    traced = apply_module._Traced(apply_module._Patient(server), tmp_path / "trace.log", ())  # type: ignore[arg-type]
-    asyncio.run(traced.call_tool("browser_type", {"selector": "#cover", "text": "x"}))
-    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
-    assert server.named("browser_status") == 3
-    assert [line for line in lines if "browser_status" in line] == []
-    assert len([line for line in lines if "typing" in line and "-> " not in line and "<- " not in line]) == 2

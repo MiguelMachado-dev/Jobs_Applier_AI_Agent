@@ -1,15 +1,15 @@
 <div align="center">
 <picture>
-  <source media="(max-width: 374px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/feder-cr/Jobs_Applier_AI_Agent/main/assets/banner-small-dark.gif">
-  <source media="(max-width: 374px)" srcset="https://raw.githubusercontent.com/feder-cr/Jobs_Applier_AI_Agent/main/assets/banner-small-light.gif">
-  <source media="(max-width: 1239px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/feder-cr/Jobs_Applier_AI_Agent/main/assets/banner-phone-dark.gif">
-  <source media="(max-width: 1239px)" srcset="https://raw.githubusercontent.com/feder-cr/Jobs_Applier_AI_Agent/main/assets/banner-phone-light.gif">
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/feder-cr/Jobs_Applier_AI_Agent/main/assets/banner-dark.gif">
-  <img alt="AIHawk. An animation: the app starts from a terminal and narrows 10 million job postings to the 25 that fit a resume; you pick three and say yes once; a Firefox window fills each form and submits it; the app shows them sent. An illustration, with invented companies and an invented person." src="https://raw.githubusercontent.com/feder-cr/Jobs_Applier_AI_Agent/main/assets/banner-light.gif" width="100%">
+  <source media="(max-width: 374px) and (prefers-color-scheme: dark)" srcset="assets/banner-small-dark.gif">
+  <source media="(max-width: 374px)" srcset="assets/banner-small-light.gif">
+  <source media="(max-width: 1239px) and (prefers-color-scheme: dark)" srcset="assets/banner-phone-dark.gif">
+  <source media="(max-width: 1239px)" srcset="assets/banner-phone-light.gif">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.gif">
+  <img alt="AIHawk. An animation: the app starts from a terminal and narrows 10 million job postings to the 25 that fit a resume; you pick three and say yes once; a Firefox window fills each form and submits it; the app shows them sent. An illustration, with invented companies and an invented person." src="assets/banner-light.gif" width="100%">
 </picture>
 <h3 align="center">An AI job application bot: automated job search, then it auto-applies to the jobs that match your resume, while you sleep.</h3>
 
-<a href="https://decodo.com/deals/residential-offer?utm_medium=affiliate&utm_source=Federico+Elia&promoter_id=15854270&fpr=7859773"><img alt="Decodo residential proxies, free trial (sponsored)" src="https://raw.githubusercontent.com/feder-cr/Jobs_Applier_AI_Agent/main/assets/decodo-residential-proxies-trial.png" width="560"></a><br>
+<a href="https://decodo.com/deals/residential-offer"><img alt="Decodo residential proxies, free trial (sponsored)" src="assets/decodo-residential-proxies-trial.png" width="560"></a><br>
 <sub>Sponsored</sub>
 
 <sub>FEATURED IN</sub><br>
@@ -43,7 +43,11 @@ Give it your resume. The job search finds the postings that fit, you pick, and i
 
 This fork runs on OpenAI, with your OpenAI key ([create one](https://platform.openai.com/api-keys)). The account needs credit.
 
-Windows, in PowerShell:
+If you have the `openai` branch checked out, run `uv run aihawk` from the repository. Set `OPENAI_API_KEY` or enter the key when prompted.
+
+This branch collects no usage events or installation ID. AIHawk sends your CV, job descriptions and form content to OpenAI as needed. See [data and privacy](docs/configuration.md#data-and-privacy) for details.
+
+For a Windows installation without a checkout, run this in PowerShell.
 
 ```powershell
 $env:OPENAI_API_KEY = "sk-..."
@@ -74,8 +78,3 @@ Written by the AIHawk team:
 ---
 
 [Sites](docs/sites.md) · [Configuration](docs/configuration.md) · [Writing a plugin](docs/plugins.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=feder-cr/Jobs_Applier_AI_Agent&type=Date&theme=dark">
-  <img alt="Star history of AIHawk" src="https://api.star-history.com/svg?repos=feder-cr/Jobs_Applier_AI_Agent&type=Date" width="100%">
-</picture>

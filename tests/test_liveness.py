@@ -120,6 +120,8 @@ def test_only_the_vendors_with_a_sure_sign_are_asked() -> None:
         "workday", "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/job/x/y_1"
     )
     for url in (
+        "https://jobs.lever.co.example/job/1",
+        "https://notlever.co/job/1",
         "https://acme.icims.com/jobs/1/engineer/job",  # a wall
         "https://jobs.smartrecruiters.com/Acme/1-engineer",
         "https://acme.applytojob.com/apply/abc/engineer",

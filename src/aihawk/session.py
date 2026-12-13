@@ -25,7 +25,7 @@ from aihawk.plugins import Plugin, always_plugins, load_plugins, plugin_for
 from aihawk.profile import CV_NAME_FILE, ensure_account_password, import_answers_file, install_resume, save_setting
 from aihawk.readiness import INSTRUCTIONS, browser_blockers
 from aihawk.scoring import NOT_JUDGED, NotAnswering, fits, question, score
-from aihawk.store import SUBMITTED, Store, Stored, write_applied
+from aihawk.store import MAIL_PROVIDER, SUBMITTED, Store, Stored, write_applied
 from aihawk.telemetry import Telemetry, vendor_of
 
 # The model reads the next WIDE postings the search ranked best and scores each of them.
@@ -125,7 +125,7 @@ class Session:
         self._client = None
 
     def refuse_key(self) -> str:
-        """The AI service refused the key. One typed in is forgotten, so the next question asks for another; one from the environment is named."""
+        """The key is wrong, as `wrong_key` says. One typed in is forgotten, so the next question asks for another; one from the environment is named."""
         self._client = None
         if self.config.key_from_environment():
             return f"The AI service refused the key in the {KEY_ENV} variable. Set a valid one there, then start AIHawk again."
@@ -144,6 +144,11 @@ class Session:
         except Exception as error:  # noqa: BLE001  Only a refusal is an answer; anything else leaves the key to be tried for real.
             return not refused(error)
         return True
+
+    async def wrong_key(self, error: BaseException) -> bool:
+        """Whether a call's refusal (401) means the key is wrong: only when the model list refuses the same key too. A key the
+        list takes and a call still refuses is an account problem, and asking for the key again would change nothing."""
+        return refused(error) and not await self.key_accepted(self.config.api_key() or "")
 
     async def credit_left(self, key: str) -> float | None:
         """The dollars this key can still spend; None when that cannot be told. OpenAI gives an API key no page for its credit,
@@ -168,13 +173,12 @@ class Session:
 
     def mail(self) -> tuple[str, str]:
         """The address the person applies with, and its mailbox: gmail, outlook, later (left for later) or empty (never asked)."""
-        answers = self.store.answers()
-        return answers.get("email", ""), answers.get("mail_provider", "")
+        return self.store.answers().get("email", ""), self.store.state(MAIL_PROVIDER)
 
     def set_mail(self, email: str, provider: str) -> None:
         if email:
             self.store.set_answer("email", email)
-        self.store.set_answer("mail_provider", provider)
+        self.store.set_state(MAIL_PROVIDER, provider)
 
     async def sign_in_mail(self, provider: str, wait: Callable[[], Awaitable[None]]) -> bool:
         """The mailbox open in the browser for the person to sign in, until `wait` returns; whether the inbox was reached."""
@@ -265,16 +269,22 @@ class Session:
 
     async def send(
         self, items: list[Stored], log: Log, begin: Callable[[int, int, Stored], None], done: Callable[[Stored, Outcome], None],
-        note: Callable[[str], None] | None = None,
+        note: Callable[[str], None] | None = None, mail: Callable[[], Awaitable[bool]] | None = None,
     ) -> list[tuple[Stored, Outcome]]:
         """Send each application once; each with what came of it. `begin` is told which one starts, of how many, and `done`
-        what came of each when it ends. `note` is told what an application waits for: a line, and an empty one when it is working again."""
+        what came of each when it ends. `note` is told what an application waits for: a line, and an empty one when it is working again.
+        `mail` is asked when a form stopped at a mailbox that is not signed in; when it answers that the mailbox is ready, that
+        application is sent again at once, once, and the batch goes on. Each item has the one outcome, the last."""
         results = []
         for number, item in enumerate(items, 1):
             begin(number, len(items), item)
             outcome = await self.apply(item, log, note)
-            results.append((item, outcome))
             done(item, outcome)
+            if outcome.needs_mail and mail is not None and await mail():
+                begin(number, len(items), item)
+                outcome = await self.apply(item, log, note)
+                done(item, outcome)
+            results.append((item, outcome))
             if outcome.reason in ACCOUNT_CAUSES:
                 # The account or the key stopped it: every application after this one would fail the same way, after the
                 # browser opened for nothing.
@@ -299,7 +309,7 @@ class Session:
             outcome = Outcome("blocked", CLOSED_WORDS, reason="closed")
             self._keep(item, host, outcome)
             self.store.set_cost(item.job.id, 0.0)
-            return self._ended(item, host, outcome, {}, started, plugin, log)
+            return self._ended(item, host, outcome, {}, started, plugin, log, account is not None)
         # The gateway's price list, read once, so each call's cost can be counted.
         await SPEND.load_prices(self.client)
         mark = SPEND.mark()
@@ -320,7 +330,7 @@ class Session:
             self.browsers -= 1
             NOTE.reset(told)
         used = await self._record(item, host, outcome, mark)
-        return self._ended(item, host, outcome, used, started, plugin, log)
+        return self._ended(item, host, outcome, used, started, plugin, log, account is not None)
 
     async def _is_closed(self, item: Stored) -> bool:
         """Whether the posting is clearly closed, by the address it was listed at and by the form's when that is on another
@@ -334,15 +344,18 @@ class Session:
         return False
 
     def _ended(
-        self, item: Stored, host: str, outcome: Outcome, used: dict[str, tuple[int, int]], started: float, plugin: Plugin | None, log: Log
+        self, item: Stored, host: str, outcome: Outcome, used: dict[str, tuple[int, int, int]], started: float, plugin: Plugin | None, log: Log,
+        had_account: bool,
     ) -> Outcome:
         """What every application ends with, whether a browser was opened or not: how it went for AIHawk's makers, and the file for
         the person."""
         # How it went, for AIHawk's makers, with nothing about the person or the job: see telemetry.py. The tokens each
-        # model took in and gave out on this application, as the gateway counted them: no price, no currency.
+        # model took in, gave out and read from the cache on this application, as the gateway counted them: no price, no currency.
+        # For a form blocked for missing_info, the kind of field that stopped it, from a fixed list. For one blocked at login, whether
+        # the store had an account for the host before the try (`had_account`, read by apply before it began, not after).
         self.telemetry.application(
             outcome.status, outcome.reason, outcome.steps, round(time.monotonic() - started, 1), plugin.name if plugin else None, host,
-            self.config.model, self.config.decision_model, used, outcome.stuck,
+            self.config.model, self.config.decision_model, used, outcome.stuck, outcome.missing, had_account,
         )
         # The file for the person outside the app. One that another program holds open must not stop the next send.
         try:
@@ -351,7 +364,7 @@ class Session:
             log("applied.csv could not be saved. Close it if another program has it open.")
         return outcome
 
-    async def _record(self, item: Stored, host: str, outcome: Outcome, mark: Mark) -> dict[str, tuple[int, int]]:
+    async def _record(self, item: Stored, host: str, outcome: Outcome, mark: Mark) -> dict[str, tuple[int, int, int]]:
         """What came of the application, kept with the job: its account, status, proof and cost. The tokens each model used."""
         self._keep(item, host, outcome)
         await SPEND.settle(self.client)

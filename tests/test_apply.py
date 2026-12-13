@@ -22,6 +22,7 @@ from aihawk.apply import (
     SYSTEM,
     Outcome,
     Report,
+    SendControl,
     apply_to_job,
     fill_form,
     instructions,
@@ -39,8 +40,8 @@ SUBMIT = {"tag": "button", "type": "submit", "in_form": True, "text": "Submit ap
 VERIFIED = json.dumps({"outcome": "submitted", "evidence": "received"})
 
 
-def ready(selector: str = "#send") -> list[Any]:
-    return [tool_call("finish_form", status="ready", summary="filled", submit_selector=selector)]
+def ready(selector: str = "#send", frame: list[str] | None = None) -> list[Any]:
+    return [tool_call("finish_form", status="ready", summary="filled", submit_selector=selector, submit_frame=frame or [])]
 
 
 # Confirm, Finish and Complete send from any element, a div or a type=button included. A stepper's "Complete" is refused too.
@@ -201,6 +202,15 @@ def test_the_rules_stop_for_three_missing_answers_only_and_work_out_the_usual_on
     for usual in ("a salary", "notice", "start", "relocating", "how they heard of the job", "cover letter", "prefer not to say", "postal code"):
         assert usual in worked_out
     assert "Employers, titles, dates and degrees come from the CV as written" in rules
+
+
+def test_the_rules_never_put_another_email_name_or_phone_into_a_page_even_to_see_what_it_does() -> None:
+    rules = " ".join(SYSTEM.split())
+    account = rules[rules.index("Never sign in, register or apply through another account"):rules.index("Stay on the form's own site")]
+    for phrase in ("No email, name or phone other than the candidate's own", "not even to see what the page does",
+                   "is reported with finish_form, not tried with another"):
+        assert phrase in account
+    assert "not even to see what the page does" in " ".join(instructions("", "").split())
 
 
 def test_the_same_call_with_the_same_answer_is_warned_then_stopped_and_nothing_is_sent() -> None:
@@ -367,7 +377,7 @@ def test_a_send_control_that_matches_several_elements_goes_back_to_the_model() -
         [tool_call("finish_form", status="ready", summary="filled", submit_selector="#send")],
     )
     report = asyncio.run(fill_form(browser, [], model, "m", "brief"))  # type: ignore[arg-type]
-    assert report.submit_selector == "#send"
+    assert report.send.selector == "#send"
     told = [m["content"] for m in model.requests[-1]["messages"] if isinstance(m, dict) and m.get("role") == "tool"]
     assert "matches 3 elements" in told[-1]
     assert browser.clicks() == []
@@ -1126,6 +1136,246 @@ def test_a_form_the_page_refuses_again_or_cannot_be_fixed_is_said_to_be_refused_
     outcome = run(ScriptedModel(ready(), UNCHANGED, ready(), UNCHANGED), HoldsBack(NAME_WANTED), tmp_path / "proof.png")
     assert (outcome.status, outcome.reason) == ("refused", "refused_by_form")
     assert outcome.summary == "the form refused it: Name (Please fill out this field)" and outcome.steps == 2
+
+
+ICIMS = ["#icims_content_iframe"]
+
+
+class InFrame(ScriptedBrowser):
+    """A form inside an iframe, as on iCIMS: the page itself says nothing of it. The frame's own text changes when the send
+    control is clicked in it, and a frame that is gone does not answer."""
+
+    def __init__(self, frame_gone: bool = False) -> None:
+        super().__init__({"#send": SUBMIT}, page={"url": "https://u/apply", "text": "the page"})
+        self.frame_text, self.frame_gone = "the form", frame_gone
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        arguments = arguments or {}
+        if name == "browser_click" and arguments.get("frame"):
+            self.frame_text = "Application received"
+        if name == "browser_evaluate" and arguments.get("frame") and "location.href" in arguments["expression"]:
+            self.calls.append((name, arguments))
+            if self.frame_gone:
+                return SimpleNamespace(isError=True, content=[SimpleNamespace(text="frame '#icims_content_iframe' matches 0 elements")])
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text=json.dumps({"url": "https://u/inner", "text": self.frame_text}))])
+        return await super().call_tool(name, arguments)
+
+
+def framed(browser: ScriptedBrowser, *names: str) -> list[dict[str, Any]]:
+    """The arguments of the calls of these tools."""
+    return [arguments for name, arguments in browser.calls if name in names]
+
+
+def test_finish_form_asks_for_the_frame_of_the_send_control() -> None:
+    parameters = apply_module.FINISH_TOOL["function"]["parameters"]
+    assert "submit_frame" in parameters["required"]
+    assert parameters["properties"]["submit_frame"]["type"] == "array" and parameters["properties"]["submit_frame"]["items"] == {"type": "string"}
+
+
+def test_a_send_control_in_a_frame_is_checked_clicked_and_read_in_its_frame(tmp_path: Path) -> None:
+    browser = InFrame()
+    outcome = run(ScriptedModel(ready("#send", ICIMS), VERIFIED), browser, tmp_path / "proof.png")
+    assert outcome.status == "submitted"
+    in_frame = {"frame": ICIMS}
+    # The check that it is one control, in the frame.
+    checks = [a for a in framed(browser, "browser_evaluate") if "querySelectorAll" in a["expression"] and ":invalid" not in a["expression"]]
+    assert checks and all(a.get("frame") == ICIMS for a in checks)
+    # The click.
+    assert framed(browser, "browser_click") == [{"selector": "#send", **in_frame}]
+    # The page reads that settle the result: the top page's, and the frame's, which is what changed.
+    reads = framed(browser, "browser_evaluate")
+    reads = [a for a in reads if "location.href" in a["expression"]]
+    assert any(a.get("frame") == ICIMS for a in reads) and any("frame" not in a for a in reads)
+    # The text of the whole page is the server's read of the top page, which holds every frame's.
+    assert framed(browser, "browser_read_text") == [{"selector": "body"}]
+    # Nothing carries any frame but the control's.
+    assert all(a.get("frame", ICIMS) == ICIMS for _, a in browser.calls)
+
+
+def test_the_page_that_is_compared_holds_the_frames_text_while_the_frame_answers() -> None:
+    send = SendControl("#send", tuple(ICIMS))
+    browser = InFrame()
+    before = asyncio.run(apply_module._page(browser, send))  # type: ignore[arg-type]
+    assert before == {"url": "https://u/apply", "text": "the page", "frame": "the form"}
+    browser.frame_text = "Application received"
+    assert asyncio.run(apply_module._settled(browser, before, send)) == {"url": "https://u/apply", "text": "the page", "frame": "Application received"}  # type: ignore[arg-type]
+    # A frame that is gone, or that cannot be read: the top page alone, as for a form with no frame.
+    gone = InFrame(frame_gone=True)
+    assert asyncio.run(apply_module._page(gone, send)) == {"url": "https://u/apply", "text": "the page"}  # type: ignore[arg-type]
+
+
+def test_a_send_control_not_in_a_frame_sends_no_frame_to_any_call(tmp_path: Path) -> None:
+    calls = []
+    for step in (ready("#send", []), [tool_call("finish_form", status="ready", summary="filled", submit_selector="#send")]):
+        browser = ScriptedBrowser({"#send": SUBMIT})
+        assert run(ScriptedModel(step, VERIFIED), browser, tmp_path / "proof.png").status == "submitted"
+        assert all("frame" not in arguments for _, arguments in browser.calls)
+        calls.append(browser.calls)
+    assert calls[0] == calls[1]
+    assert [name for name, _ in calls[0] if name == "browser_click"] == ["browser_click"]
+
+
+@pytest.mark.parametrize("said", ["#icims_content_iframe", {"0": "#f"}, 7, None, [1], [None], [""], ["  "], ["#a", ""], [["#a"]]])
+def test_a_frame_that_is_not_a_list_of_strings_is_no_frame(said: Any) -> None:
+    browser = ScriptedBrowser()
+    model = ScriptedModel([tool_call("finish_form", status="ready", summary="filled", submit_selector="#send", submit_frame=said)])
+    report = asyncio.run(fill_form(browser, [], model, "m", "brief"))  # type: ignore[arg-type]
+    assert report.send == SendControl("#send") and report.send.arguments() == {}
+    assert all("frame" not in arguments for _, arguments in browser.calls)
+
+
+def test_the_frame_of_the_send_control_is_what_finish_form_said_outermost_first() -> None:
+    model = ScriptedModel(ready("#send", ["#outer", "#inner"]))
+    report = asyncio.run(fill_form(ScriptedBrowser(), [], model, "m", "brief"))  # type: ignore[arg-type]
+    assert report.send == SendControl("#send", ("#outer", "#inner")) and report.send.arguments() == {"frame": ["#outer", "#inner"]}
+
+
+class FramedHoldsBack(HoldsBack):
+    """HoldsBack for a form in a frame: the page's validation is asked in the frame, and the click is in it."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        if name == "browser_click" and self.wants:
+            self.calls.append((name, arguments or {}))
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text="clicked")])
+        return await super().call_tool(name, arguments)
+
+
+def test_the_fields_the_page_refuses_are_asked_in_the_frame_and_the_retry_carries_the_new_control(tmp_path: Path) -> None:
+    browser = FramedHoldsBack(NAME_WANTED)
+    after = ["#icims_content_iframe", "#step_two"]
+    model = ScriptedModel(
+        ready("#send", ICIMS), UNCHANGED, [tool_call("browser_type", selector="#name", text="Ada")], ready("#send", after), VERIFIED,
+    )
+    outcome = run(model, browser, tmp_path / "proof.png")
+    assert outcome.status == "submitted"
+    asked = [a for a in framed(browser, "browser_evaluate") if ":invalid" in a["expression"]]
+    assert [a.get("frame") for a in asked] == [ICIMS]
+    assert [a.get("frame") for a in framed(browser, "browser_click")] == [ICIMS, after]
+
+
+STEP_ONE = {"url": "https://u/apply", "text": "Step 1 of 3: your details"}
+STEP_TWO = {"url": "https://u/apply", "text": "Step 2 of 3: questions"}
+RECEIVED = {"url": "https://u/thanks", "text": "Application received"}
+NEXT = json.dumps({"outcome": "next_step", "evidence": "another step to fill"})
+
+
+class InSteps(ScriptedBrowser):
+    """A form in steps: each click moves to the next of `pages`, and the last one stays."""
+
+    def __init__(self, *pages: dict[str, str]) -> None:
+        super().__init__({"#send": SUBMIT, "#next": SUBMIT}, page=pages[0])
+        self.pages, self.at = pages, 0
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        if name == "browser_click":
+            self.at = min(self.at + 1, len(self.pages) - 1)
+            self.page = self.pages[self.at]
+        return await super().call_tool(name, arguments)
+
+
+def test_the_verifying_model_may_say_a_next_step_and_is_told_a_controls_label_is_never_a_confirmation() -> None:
+    assert "next_step" in apply_module.VERIFY_SCHEMA["properties"]["outcome"]["enum"]
+    assert "next_step" in apply_module.VERIFY_SYSTEM and "label is never a confirmation" in apply_module.VERIFY_SYSTEM
+    assert "name it in finish_form" in SYSTEM and "Do not send the application yourself" in SYSTEM
+
+
+def test_the_icims_text_no_longer_says_a_submit_button_sends_whatever_the_step_list_shows() -> None:
+    text = (Path(apply_module.__file__).parent / "plugins" / "icims.md").read_text(encoding="utf-8")
+    assert "whatever the step list shows" not in text and "no review page" not in text
+    assert "#quesp_form_submit_i" in text and "#cp_form_submit_i" in text and "never click it" in text
+
+
+def test_a_next_step_goes_back_to_the_model_and_the_second_clicks_confirmation_makes_it_submitted(tmp_path: Path) -> None:
+    browser = InSteps(STEP_ONE, STEP_TWO, RECEIVED)
+    first = [tool_call("finish_form", status="ready", summary="filled one", submit_selector="#send", submit_frame=[], made_account=True)]
+    model = ScriptedModel(first, NEXT, ready("#next"), VERIFIED)
+    outcome = run(model, browser, tmp_path / "proof.png")
+    assert outcome.status == "submitted" and outcome.reason == ""
+    assert browser.clicks() == ["#send", "#next"]
+    # Steps add up over the rounds, and an account made in the first one is still made.
+    assert outcome.steps == 2 and outcome.made_account is True and outcome.next_step is None
+    # The second turn's brief is the original one, then that the application moved on.
+    brief = model.requests[2]["messages"][1]["content"]
+    assert brief.startswith("The form: https://u/apply") and "moved on to its next step" in brief and "finish_form" in brief
+
+
+def test_a_next_step_that_leaves_the_page_unchanged_is_unconfirmed_and_the_model_is_not_asked_again(tmp_path: Path) -> None:
+    browser = ScriptedBrowser({"#send": SUBMIT}, page=STEP_ONE)
+    model = ScriptedModel(ready(), NEXT)
+    outcome = run(model, browser, tmp_path / "proof.png")
+    assert outcome.status == "unconfirmed" and browser.clicks() == ["#send"]
+    assert len(model.requests) == 2 and outcome.next_step is None
+
+
+def test_a_site_that_goes_round_its_steps_ends_as_unconfirmed_when_a_page_comes_back(tmp_path: Path) -> None:
+    browser = InSteps(STEP_ONE, STEP_TWO, STEP_ONE)
+    model = ScriptedModel(ready(), NEXT, ready("#next"), NEXT)
+    outcome = run(model, browser, tmp_path / "proof.png")
+    assert outcome.status == "unconfirmed" and outcome.steps == 2 and outcome.next_step is None
+    assert browser.clicks() == ["#send", "#next"] and not model.steps
+    # A longer way round is still caught: no number of rounds is fixed, a page seen before is what ends it.
+    third = {"url": "https://u/apply", "text": "Step 3 of 3: review"}
+    browser = InSteps(STEP_ONE, STEP_TWO, third, STEP_TWO)
+    model = ScriptedModel(ready(), NEXT, ready("#next"), NEXT, ready("#next"), NEXT)
+    assert run(model, browser, tmp_path / "proof.png").status == "unconfirmed"
+    assert browser.clicks() == ["#send", "#next", "#next"] and not model.steps
+
+
+def test_a_blocked_report_in_a_later_step_ends_as_blocked_with_what_it_missed(tmp_path: Path) -> None:
+    blocked = [tool_call("finish_form", status="blocked", blocked_by="missing_info", missing="id_number", summary="asks a passport number")]
+    outcome = run(ScriptedModel(ready(), NEXT, blocked), InSteps(STEP_ONE, STEP_TWO), tmp_path / "proof.png")
+    assert (outcome.status, outcome.reason, outcome.missing, outcome.steps) == ("blocked", "missing_info", "id_number", 2)
+
+
+def test_the_refusal_retry_happens_once_and_a_second_refusal_ends_refused_with_no_third_turn(tmp_path: Path) -> None:
+    browser = HoldsBack(NAME_WANTED)
+    model = ScriptedModel(ready(), UNCHANGED, ready(), UNCHANGED, ready())
+    outcome = run(model, browser, tmp_path / "proof.png")
+    assert (outcome.status, outcome.reason, outcome.steps) == ("refused", "refused_by_form", 2)
+    assert browser.clicks() == ["#send", "#send"] and len(model.steps) == 1
+
+
+def test_the_frame_of_the_new_rounds_control_is_the_one_its_click_is_made_in(tmp_path: Path) -> None:
+    browser = InSteps(STEP_ONE, STEP_TWO, RECEIVED)
+    after = ["#icims_content_iframe", "#step_two"]
+    model = ScriptedModel(ready("#send", ICIMS), NEXT, ready("#next", after), VERIFIED)
+    assert run(model, browser, tmp_path / "proof.png").status == "submitted"
+    assert framed(browser, "browser_click") == [{"selector": "#send", "frame": ICIMS}, {"selector": "#next", "frame": after}]
+
+
+@pytest.mark.parametrize(
+    ("blocked_by", "said", "kind"),
+    [
+        ("missing_info", "id_number", "id_number"),
+        ("missing_info", "street_address", "street_address"),
+        ("missing_info", "Passport 123 for Ada Rossi", "other"),  # a free string from the model never goes through
+        ("missing_info", "none", "other"),
+        ("missing_info", "", "other"),
+        ("missing_info", None, "other"),
+        ("captcha", "id_number", ""),
+        ("none", "id_number", ""),
+    ],
+)
+def test_a_form_blocked_for_missing_info_says_the_kind_of_field_from_the_fixed_list_and_no_other_stop_does(
+    blocked_by: str, said: Any, kind: str, tmp_path: Path
+) -> None:
+    arguments: dict[str, Any] = {"status": "blocked", "blocked_by": blocked_by, "summary": "stopped", "submit_selector": ""}
+    if said is not None:
+        arguments["missing"] = said
+    outcome = run(ScriptedModel([tool_call("finish_form", **arguments)]), ScriptedBrowser(), tmp_path / "proof.png")
+    assert (outcome.status, outcome.reason, outcome.missing) == ("blocked", blocked_by if blocked_by != "none" else "other", kind)
+
+
+def test_the_kind_of_field_is_asked_for_by_finish_form_from_the_same_list_the_code_checks() -> None:
+    parameters = apply_module.FINISH_TOOL["function"]["parameters"]
+    assert "missing" in parameters["required"]
+    assert parameters["properties"]["missing"]["enum"] == ["none", *apply_module.MISSING_KINDS]
+
+
+def test_a_form_the_page_refuses_and_the_model_then_blocks_for_missing_info_keeps_the_kind(tmp_path: Path) -> None:
+    blocked = [tool_call("finish_form", status="blocked", blocked_by="missing_info", missing="third_person", summary="a reference", submit_selector="")]
+    outcome = run(ScriptedModel(ready(), UNCHANGED, blocked), HoldsBack(NAME_WANTED), tmp_path / "proof.png")
+    assert (outcome.reason, outcome.missing) == ("missing_info", "third_person")
 
 
 def test_a_page_that_moved_on_is_never_taken_for_a_refusal_and_never_sent_again(tmp_path: Path) -> None:

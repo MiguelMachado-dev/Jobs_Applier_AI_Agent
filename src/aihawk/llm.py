@@ -35,12 +35,12 @@ TIMEOUT = 180.0
 
 
 # A spend's total and tokens at one moment: see Spend.mark.
-Mark = tuple[float, dict[str, tuple[int, int]]]
+Mark = tuple[float, dict[str, tuple[int, int, int]]]
 
 
 class Spend:
     """What the model calls cost, in dollars: each call's tokens at the gateway's own price for its model, added up. The
-    tokens each model took in and gave out are counted too, every call, priced or not.
+    tokens each model took in, gave out and read from the gateway's cache are counted too, every call, priced or not.
 
     The prices come from PRICES and from the gateway's /models list where it gives any, and give each call's cost the moment it
     ends. A gateway that keeps a record of what it charged is read by `settle`, which corrects the total. A model neither prices
@@ -53,8 +53,8 @@ class Spend:
         self.unpriced = 0
         self.loaded = False
         self.pending: list[tuple[str, float]] = []  # the gateway's id of each call not yet settled, and its estimate
-        # The tokens each model took in and gave out.
-        self.tokens: dict[str, tuple[int, int]] = {}
+        # The tokens each model took in, gave out, and of those taken in, read from the cache.
+        self.tokens: dict[str, tuple[int, int, int]] = {}
 
     async def load_prices(self, client: AsyncOpenAI) -> None:
         """The price list, once. A gateway that does not give one leaves every call unpriced; nothing else stops."""
@@ -82,12 +82,12 @@ class Spend:
             return 0.0
         prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
         completion = int(getattr(usage, "completion_tokens", 0) or 0)
-        taken, given = self.tokens.get(model, (0, 0))
-        self.tokens[model] = (taken + prompt, given + completion)
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = int(getattr(details, "cached_tokens", 0) or 0)
+        taken, given, read = self.tokens.get(model, (0, 0, 0))
+        self.tokens[model] = (taken + prompt, given + completion, read + cached)
         estimate = 0.0
         if (price := self.prices.get(model)) is not None:
-            details = getattr(usage, "prompt_tokens_details", None)
-            cached = int(getattr(details, "cached_tokens", 0) or 0)
             estimate = (prompt - cached) * price[0] + cached * price[2] + completion * price[1]
             self.total += estimate
         else:
@@ -100,14 +100,15 @@ class Spend:
         """Where the count stands now, to ask later what came after it."""
         return self.total, dict(self.tokens)
 
-    def since(self, mark: Mark) -> tuple[float, dict[str, tuple[int, int]]]:
-        """What the calls after `mark` cost, and the tokens each model took in and gave out in them; a model that took none is left out."""
+    def since(self, mark: Mark) -> tuple[float, dict[str, tuple[int, int, int]]]:
+        """What the calls after `mark` cost, and the tokens each model took in, gave out and read from the cache in them; a model
+        whose three counts did not change is left out."""
         total, before = mark
         used = {}
-        for model, (taken, given) in self.tokens.items():
-            taken_before, given_before = before.get(model, (0, 0))
-            if (taken, given) != (taken_before, given_before):
-                used[model] = (taken - taken_before, given - given_before)
+        for model, counts in self.tokens.items():
+            counts_before = before.get(model, (0, 0, 0))
+            if counts != counts_before:
+                used[model] = (counts[0] - counts_before[0], counts[1] - counts_before[1], counts[2] - counts_before[2])
         return self.total - total, used
 
     async def settle(self, client: AsyncOpenAI) -> None:
@@ -204,7 +205,8 @@ def money(cost: float) -> str:
 
 
 def refused(error: BaseException) -> bool:
-    """Whether OpenAI refused the key: the one failure that the person must fix before anything can work."""
+    """Whether OpenAI answered a call with 401. Whether the key is wrong or the account is the problem is told by the model
+    list: see `Session.wrong_key`."""
     return isinstance(error, AuthenticationError)
 
 
@@ -340,12 +342,13 @@ def refusal_in_words(error: BaseException) -> str:
 
 def known(error: BaseException) -> bool:
     """Whether `explain` has words for this kind of error. One it has none for is unexpected, and goes to the error log."""
-    return isinstance(error, APIConnectionError | RateLimitError | InternalServerError | BadRequestError) or account_problem(error)
+    return isinstance(error, APIConnectionError | RateLimitError | InternalServerError | BadRequestError) or account_problem(error) or refused(error)
 
 
 def explain(error: Exception, step: str = "press → to go on.") -> str:
     """What a failed model call says in plain words and what to do about it; `step` is what to press once the account is mended,
-    for the place the call failed in. The error's own text stays out, but for a refusal nothing explains: the key can be in it."""
+    for the place the call failed in. The error's own text stays out, but for a refusal nothing explains: the key can be in it. A 401
+    is told here only when the key was not wrong (the model list takes it): the account is."""
     why = cause(error)
     if why == "no_credit":
         return f"Your OpenAI account has no credit left. Add some at {BILLING_URL}, then {step}"
@@ -363,6 +366,9 @@ def explain(error: Exception, step: str = "press → to go on.") -> str:
     if why == "refused_other":
         said = refusal_in_words(error)
         return f"OpenAI refused this key for the request{': ' + said.rstrip('.') if said else ''}.{after}"
+    if refused(error):
+        said = refusal_in_words(error)
+        return f"OpenAI accepted your key but refused the call{': ' + said.rstrip('.') if said else ''}. Check your account at platform.openai.com, then {step}"
     if account_problem(error):
         return f"The AI service refused the request. Check your OpenAI account at platform.openai.com, then {step}"
     if isinstance(error, APITimeoutError):

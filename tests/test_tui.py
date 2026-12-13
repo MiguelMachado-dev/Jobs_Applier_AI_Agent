@@ -40,11 +40,11 @@ from aihawk.cli import main as cli_main
 from aihawk.config import Config, ConfigError, load_config
 from aihawk.database import Job
 from aihawk.library import Library
-from aihawk.llm import cause, error_name, explain, refused
+from aihawk.llm import cause, error_name, explain, known, refused
 from aihawk.profile import import_answers_file, install_resume, read_resume
 from aihawk.screens import Choice, Confirm, JobDetails, Said, SendBatch, SentDetails, SentList, Settings, SignIn, StopSending, TextPrompt
 from aihawk.session import Session
-from aihawk.store import Proof, Store, Stored
+from aihawk.store import MAIL_PROVIDER, Proof, Store, Stored
 from aihawk.tui import AIHawk
 from fakes import ScriptedBrowser, publish
 
@@ -94,7 +94,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (folder / "aihawk.yaml").write_text(f"database: {published(tmp_path)}\n", encoding="utf-8")
     # A home where a mailbox is already set up, so the start does not ask about it: the question has its own tests.
     store = Store(folder / "data" / "jobs.db")
-    store.set_answer("mail_provider", "gmail")
+    store.set_state(MAIL_PROVIDER, "gmail")
     store.close()
     return folder
 
@@ -654,7 +654,7 @@ def test_a_resume_that_cannot_be_read_is_one_event_with_its_kind_and_not_two(hom
 
     asyncio.run(run())
     failures = [event["properties"] for event in tracked if event["event"] == "start_step"]
-    assert [(step["step"], step["error"], step["kind"]) for step in failures] == [("resume_failed", "ConfigError", ".txt")]
+    assert [(step["step"], step["error"], step["kind"]) for step in failures] == [("resume_failed", "ResumeNoText", ".txt")]
 
 
 @pytest.mark.parametrize("name", ["cv.txt", "cv.md"])
@@ -708,6 +708,30 @@ def test_an_old_word_file_says_what_to_do(tmp_path: Path) -> None:
     path.write_bytes(b"old")
     with pytest.raises(ConfigError, match="PDF or .docx"):
         read_resume(path)
+
+
+def test_each_problem_with_a_resume_file_has_its_own_name_in_what_the_makers_are_told(tmp_path: Path) -> None:
+    short = tmp_path / "short.txt"
+    short.write_text("too short", encoding="utf-8")
+    old = tmp_path / "cv.doc"
+    old.write_bytes(b"old")
+    broken_pdf = tmp_path / "broken.pdf"
+    broken_pdf.write_bytes(b"this is not a pdf")
+    broken_docx = tmp_path / "broken.docx"
+    broken_docx.write_bytes(b"this is not a zip")
+    scan = tmp_path / "scan.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(100, 100)
+    with scan.open("wb") as out:
+        writer.write(out)
+    cases = [
+        (tmp_path / "nothing.pdf", "ResumeNotFound"), (old, "ResumeOldWord"), (broken_pdf, "ResumeUnreadable"),
+        (broken_docx, "ResumeUnreadable"), (short, "ResumeNoText"), (scan, "ResumeNoText"),
+    ]
+    for path, name in cases:
+        with pytest.raises(ConfigError) as caught:
+            read_resume(path)
+        assert error_name(caught.value) == name, path.name
 
 
 def test_a_new_resume_never_invents_a_contact_detail(home: Path, resume: Path) -> None:
@@ -837,6 +861,7 @@ def test_a_key_from_the_file_that_openai_refuses_is_forgotten_and_asked_for_agai
     async def run() -> None:
         app = AIHawk(home, resume)
         app.session._client = RefusingModel()  # type: ignore[assignment]
+        app.session.key_accepted = accepting(False)  # type: ignore[method-assign]
         async with app.run_test(size=(140, 40)) as pilot:
             await settle(pilot, app)
             assert isinstance(app.screen, TextPrompt)
@@ -854,6 +879,7 @@ def test_a_key_from_the_environment_that_openai_refuses_is_named_and_not_asked_f
     async def run() -> None:
         app = AIHawk(home, resume)
         app.session._client = RefusingModel()  # type: ignore[assignment]
+        app.session.key_accepted = accepting(False)  # type: ignore[method-assign]
         async with app.run_test(size=(140, 40)) as pilot:
             await settle(pilot, app)
             assert not isinstance(app.screen, TextPrompt)
@@ -1191,7 +1217,7 @@ def steps_sent(tracked: list[dict[str, Any]]) -> list[str]:
     return [event["properties"]["step"] for event in tracked if event["event"] == "start_step"]
 
 
-def test_a_mailbox_set_up_is_not_asked_at_the_start_and_a_code_it_cannot_read_asks_after_the_batch_and_that_one_is_sent_again(
+def test_a_mailbox_set_up_is_not_asked_at_the_start_and_a_code_it_cannot_read_asks_at_that_application_and_it_is_sent_again(
     home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The mailbox is set up, as the home's is, but its sign-in has lapsed: only a code it cannot read asks again.
@@ -1221,16 +1247,139 @@ def test_a_mailbox_set_up_is_not_asked_at_the_start_and_a_code_it_cannot_read_as
     asyncio.run(run())
     assert server.calls[-1] == ("browser_close", {})
     assert [call["job"].company for call in calls] == ["Bestco", "Bestco"]
-    answers = answers_of(load_config(home))
-    assert answers["email"] == "ada@gmail.com" and answers["mail_provider"] == "gmail"
+    assert mail_saved(home) == ("ada@gmail.com", "gmail")
     assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
 
 
-def test_the_mail_left_for_later_at_the_start_is_not_asked_again_by_a_batch_with_a_code_in_the_same_run(
+def test_a_code_it_cannot_read_in_the_middle_of_a_batch_asks_at_once_and_that_job_is_sent_again_before_the_next_ones(
+    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripted_server(monkeypatch, ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"}))
+    calls: list[Any] = []
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        fake_apply(app, [Outcome("submitted", "sent"), NO_MAIL, Outcome("submitted", "sent"), Outcome("submitted", "sent")], calls)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            await pilot.press("space", "space", "space", "a")
+            await wait_for_screen(pilot, SendBatch)
+            await pilot.press("enter")
+            await wait_for_screen(pilot, TextPrompt)
+            # Asked while the batch is on its second job: the third has not started.
+            assert app.screen.question == "A site sent a code to your email. Which email is it, so AIHawk can read it?"
+            assert [call["job"].company for call in calls] == ["Bestco", "Lowly"]
+            await pilot.press("enter")
+            await wait_for_screen(pilot, SignIn)
+            await pilot.press("enter")
+            await wait_for_apply(pilot, app)
+            assert app.query_one(Said).said.count("3 sent. Press s to see them.") == 1
+
+    asyncio.run(run())
+    assert [call["job"].company for call in calls] == ["Bestco", "Lowly", "Lowly", "Noplugin"]
+    assert mail_saved(home)[1] == "gmail"
+    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
+
+
+def test_a_job_that_stops_for_the_code_again_after_the_mailbox_is_ready_is_not_sent_a_third_time(
+    home: Path, resume: Path, restored_apply: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripted_server(monkeypatch, ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"}))
+    calls: list[Any] = []
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        fake_apply(app, [NO_MAIL, NO_MAIL, Outcome("submitted", "sent")], calls)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            await pilot.press("space", "space", "a")
+            await wait_for_screen(pilot, SendBatch)
+            await pilot.press("enter")
+            await wait_for_screen(pilot, TextPrompt)
+            await pilot.press("enter")
+            await wait_for_screen(pilot, SignIn)
+            await pilot.press("enter")
+            await wait_for_apply(pilot, app)
+            # The second stop is that job's outcome: no second question, and the batch goes on to the next job.
+            assert not isinstance(app.screen, TextPrompt)
+            assert app.query_one(Said).said.count("1 sent, 1 not sent. Press s to see why.") == 1
+
+    asyncio.run(run())
+    assert [call["job"].company for call in calls] == ["Bestco", "Bestco", "Lowly"]
+
+
+def test_the_mail_left_for_later_by_a_code_in_a_batch_is_not_asked_again_by_the_next_code_in_the_same_run(
+    home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
+) -> None:
+    calls: list[Any] = []
+
+    async def run() -> None:
+        app = scripted_app(home, resume)
+        fake_apply(app, [NO_MAIL, NO_MAIL, Outcome("submitted", "sent")], calls)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            await pilot.press("space", "space", "space", "a")
+            await wait_for_screen(pilot, SendBatch)
+            await pilot.press("enter")
+            await wait_for_screen(pilot, TextPrompt)
+            assert len(calls) == 1, "asked at the first stop, before the other jobs"
+            await pilot.press("escape")
+            await wait_for_apply(pilot, app)
+            # The second code was not asked about, and the batch went on to the third job; nothing was sent again.
+            assert not isinstance(app.screen, TextPrompt) and app.mail_left and app.session.mail()[1] == "later"
+            assert app.query_one(Said).said.count("1 sent, 2 not sent. Press s to see why.") == 1
+
+    asyncio.run(run())
+    assert [call["job"].company for call in calls] == ["Bestco", "Lowly", "Noplugin"]
+    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
+
+
+def test_escape_at_the_sign_in_leaves_the_mailbox_not_connected_and_the_next_launch_asks_again(
+    home: Path, resume: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(home / "data" / "jobs.db")
+    store.set_state(MAIL_PROVIDER, "")
+    store.close()
+    scripted_server(monkeypatch, ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"}))
+
+    async def launch(answer_with: str | None) -> None:
+        app = scripted_app(home, resume)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            assert app.screen.question == "Some job sites email a code to confirm it is you. Which email do you apply with?"
+            if answer_with is None:
+                assert app.screen.query_one(Input).value == "ada@gmail.com"
+                await pilot.press("escape")
+                await settle(pilot, app)
+                return
+            app.screen.query_one(Input).value = answer_with
+            await pilot.press("enter")
+            await wait_for_screen(pilot, SignIn)
+            await pilot.press("escape")
+            await wait_for_sign_in_to_close(pilot, app)
+            await settle(pilot, app)
+            assert app.mail_left
+
+    asyncio.run(launch("ada@gmail.com"))
+    assert mail_saved(home) == ("ada@gmail.com", "later")
+    asyncio.run(launch(None))
+    assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later", "mail_asked", "mail_later"]
+
+
+def mail_saved(home: Path) -> tuple[str, str]:
+    config = load_config(home)
+    store = Store(config.store_file)
+    try:
+        return store.answers().get("email", ""), store.state(MAIL_PROVIDER)
+    finally:
+        store.close()
+
+
+def test_the_mail_left_for_later_at_the_start_is_not_asked_again_by_a_code_in_a_batch_in_the_same_run(
     home: Path, resume: Path, restored_apply: Any, tracked: list[dict[str, Any]]
 ) -> None:
     store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "")
+    store.set_state(MAIL_PROVIDER, "")
     store.close()
     calls: list[Any] = []
 
@@ -1248,9 +1397,9 @@ def test_the_mail_left_for_later_at_the_start_is_not_asked_again_by_a_batch_with
             await wait_for_screen(pilot, SendBatch)
             await pilot.press("enter")
             await wait_for_apply(pilot, app)
-            # The batch's code says the mail was left and goes on: there is no second question in this run.
+            # The code in the batch is not asked about again and nothing is sent again: its own line says why.
             assert not isinstance(app.screen, TextPrompt) and len(calls) == 1
-            assert app.query_one(Said).said.count("Mail left for later: e, then Your mail.") == 2
+            assert app.query_one(Said).said.count("Mail left for later: e, then Your mail.") == 1
 
     asyncio.run(run())
     assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_later"]
@@ -1260,7 +1409,7 @@ def test_the_mail_is_asked_at_the_start_after_the_resume_and_before_the_jobs_whe
     home: Path, resume: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "")
+    store.set_state(MAIL_PROVIDER, "")
     store.close()
     scripted_server(monkeypatch, ScriptedServer(page={"url": "https://mail.google.com/mail/u/0/#inbox", "text": "Inbox"}))
 
@@ -1280,13 +1429,13 @@ def test_the_mail_is_asked_at_the_start_after_the_resume_and_before_the_jobs_whe
             assert companies(app) == ["Bestco", "Lowly", "Noplugin"] and not app.mail_left
 
     asyncio.run(run())
-    assert answers_of(load_config(home))["mail_provider"] == "gmail"
+    assert mail_saved(home)[1] == "gmail"
     assert [step for step in steps_sent(tracked) if step.startswith("mail")] == ["mail_asked", "mail_ready"]
 
 
 def test_the_mail_left_for_later_in_an_earlier_launch_is_asked_again_in_a_new_one(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
     store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "later")
+    store.set_state(MAIL_PROVIDER, "later")
     store.close()
 
     async def run() -> None:
@@ -1304,7 +1453,7 @@ def test_the_mail_left_for_later_in_an_earlier_launch_is_asked_again_in_a_new_on
 
 def test_the_mail_is_not_asked_twice_in_one_launch_when_the_start_runs_again(home: Path, resume: Path, tracked: list[dict[str, Any]]) -> None:
     store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "")
+    store.set_state(MAIL_PROVIDER, "")
     store.close()
 
     async def run() -> None:
@@ -1327,7 +1476,7 @@ def test_the_mail_question_is_plain_and_an_address_that_is_neither_gmail_nor_out
     home: Path, resume: Path
 ) -> None:
     store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "")
+    store.set_state(MAIL_PROVIDER, "")
     store.close()
 
     async def run() -> None:
@@ -1366,7 +1515,7 @@ def test_a_mailbox_is_not_opened_in_a_browser_that_cannot_open_here(home: Path, 
 
     monkeypatch.setattr(session_module, "sign_in_browser", never)
     store = Store(home / "data" / "jobs.db")
-    store.set_answer("mail_provider", "")
+    store.set_state(MAIL_PROVIDER, "")
     store.close()
 
     async def run() -> None:
@@ -1380,6 +1529,7 @@ def test_a_mailbox_is_not_opened_in_a_browser_that_cannot_open_here(home: Path, 
             assert not isinstance(app.screen, SignIn)
             words = readiness_module.INSTRUCTIONS["no_display"]
             assert app.query_one(Said).said.count(words) == 2, "at the start, and again where the mailbox would open"
+            assert app.session.mail() == ("ada@gmail.com", "later")
 
     asyncio.run(run())
 
@@ -1412,6 +1562,7 @@ def test_a_mailbox_that_still_shows_its_sign_in_page_is_a_question_with_no_empty
             await wait_for_sign_in_to_close(pilot, app)
             await wait_for_apply(pilot, app)
             assert "Mail left for later: e, then Your mail." in app.query_one(Said).said
+            assert app.session.mail() == ("ada@gmail.com", "later")
 
     asyncio.run(run())
 
@@ -1433,6 +1584,7 @@ def test_escape_on_the_sign_in_is_later_not_done(home: Path, resume: Path, resto
             await wait_for_apply(pilot, app)
             assert "Signed in to Gmail." not in app.query_one(Said).said
             assert "Mail left for later: e, then Your mail." in app.query_one(Said).said
+            assert app.session.mail() == ("ada@gmail.com", "later")
 
     asyncio.run(run())
 
@@ -1565,6 +1717,7 @@ def test_a_key_the_service_refuses_while_scoring_still_asks_for_another(home: Pa
     async def run() -> None:
         app = AIHawk(home, resume)
         app.session._client = RefusingModel()  # type: ignore[assignment]
+        app.session.key_accepted = accepting(False)  # type: ignore[method-assign]
         async with app.run_test(size=(140, 40)) as pilot:
             await settle(pilot, app)
             assert "refused the key" in log_text(app) and not app.session.store.with_status("passed_over")
@@ -1749,6 +1902,7 @@ def test_a_key_that_was_refused_goes_straight_to_the_input_with_its_problem_and_
     async def run() -> None:
         app = AIHawk(home, resume)
         app.session._client = RefusingModel()  # type: ignore[assignment]
+        app.session.key_accepted = accepting(False)  # type: ignore[method-assign]
         async with app.run_test(size=(80, 24)) as pilot:
             await settle(pilot, app)
             assert isinstance(app.screen, TextPrompt) and not isinstance(app.screen, Choice)
@@ -1884,10 +2038,43 @@ def test_the_answers_the_person_sees_and_counts_leave_out_aihawks_own(home: Path
     store = app.session.store
     store.set_answer("account_password", "G-secret")
     store.set_answer("phone", "123")
-    store.set_answer("mail_provider", "gmail")
+    store.set_state(MAIL_PROVIDER, "gmail")
     assert [row[0] for row in app.answer_rows()] == ["answer:phone", "answer:"]
     assert {key: now for key, _, now in app.setting_rows()}["answers"] == "1"
     assert "G-secret" not in str(app.answer_rows())
+
+
+def test_the_mailbox_state_is_not_an_answer_the_model_reads_or_the_person_sees(home: Path) -> None:
+    app = AIHawk(home)
+    app.session.set_mail("ada@gmail.com", "later")
+    store = app.session.store
+    assert "email: ada@gmail.com" in store.answers_text()
+    assert "mail_provider" not in store.answers_text() and "later" not in store.answers_text()
+    assert "mail_provider" not in str(app.answer_rows()) and "later" not in str(app.answer_rows())
+    assert app.session.mail() == ("ada@gmail.com", "later")
+
+
+def test_the_mail_is_kept_and_read_back_whatever_its_state(home: Path) -> None:
+    session = AIHawk(home).session
+    for provider in ("gmail", "later", ""):
+        session.set_mail("ada@gmail.com", provider)
+        assert session.mail() == ("ada@gmail.com", provider)
+    assert session.store.answers()["email"] == "ada@gmail.com" and "mail_provider" not in session.store.answers()
+
+
+def test_a_mailbox_an_old_store_kept_as_an_answer_stays_connected_and_leaves_the_answers(home: Path) -> None:
+    path = load_config(home).store_file
+    store = Store(path)
+    store.set_state(MAIL_PROVIDER, "")
+    store.set_answer("mail_provider", "gmail")
+    store._db.execute("PRAGMA user_version = 5")
+    store.close()
+    for _ in range(2):
+        store = Store(path)
+        assert store.state(MAIL_PROVIDER) == "gmail" and "mail_provider" not in store.answers()
+        assert "gmail" not in store.answers_text()
+        store.close()
+    assert AIHawk(home).session.mail()[1] == "gmail"
 
 
 def test_every_reason_a_form_stops_for_has_plain_words_and_an_unknown_one_does_not_blame_the_service() -> None:
@@ -2523,6 +2710,29 @@ def test_a_key_the_service_accepts_is_a_yes(home: Path) -> None:
     session.close()
 
 
+@pytest.mark.parametrize(
+    ("error", "listed", "wrong"),
+    [
+        (status_error(AuthenticationError, 401), False, True),
+        # The list takes the key: the call was refused for the account, not for the key.
+        (status_error(AuthenticationError, 401), True, False),
+        # Only a 401 is asked about: any other failure never says the key is wrong.
+        (status_error(PermissionDeniedError, 403), False, False),
+        (status_error(InternalServerError, 503), False, False),
+    ],
+)
+def test_a_401_is_a_wrong_key_only_when_the_model_list_refuses_the_key_too(home: Path, error: Exception, listed: bool, wrong: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    session = Session(home)
+    session.config.save_key("sk-test-mine")
+    asked = accepting(listed)
+    session.key_accepted = asked  # type: ignore[method-assign]
+    assert asyncio.run(session.wrong_key(error)) is wrong
+    # The list is asked about the key in use, and only for a 401.
+    assert asked.keys == (["sk-test-mine"] if refused(error) else [])  # type: ignore[attr-defined]
+    session.close()
+
+
 def test_a_key_given_from_the_settings_after_the_start_stopped_for_want_of_one_goes_on_with_the_start(
     home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3038,7 +3248,7 @@ def test_an_unexplained_refusal_shows_the_services_words_cut_and_without_a_key_o
     said = explain(refusal(403, long, "access_denied", PermissionDeniedError))
     shown = said.removeprefix("OpenAI refused this key for the request: ").removesuffix(f" Then {GO_ON}")
     assert len(shown) <= 121 and shown.endswith("….") and "request id" not in said
-    assert "sk-orca" not in explain(refusal(403, "bad key sk-test-secret123456", "x", PermissionDeniedError))
+    assert "sk-test" not in explain(refusal(403, "bad key sk-test-secret123456", "x", PermissionDeniedError))
 
 
 def test_a_step_names_what_to_press_in_the_place_it_failed() -> None:
@@ -3125,6 +3335,7 @@ def test_the_resume_is_remembered_across_every_failure_of_the_account_or_the_ser
     async def run() -> None:
         app = AIHawk(home, resume)
         app.session._client = ResumeRefused(error)  # type: ignore[assignment]
+        app.session.key_accepted = accepting(False)  # type: ignore[method-assign]
         async with app.run_test(size=(80, 24)) as pilot:
             if isinstance(error, RateLimitError):
                 # Told in a question of its own, whose Esc leaves the line checked below.
@@ -3134,7 +3345,7 @@ def test_the_resume_is_remembered_across_every_failure_of_the_account_or_the_ser
             await pilot.pause(0.2)
             assert app.remembered == resume
             if isinstance(error, AuthenticationError):
-                # The key is asked for again, and the resume after it, with the file in.
+                # The model list refuses the key too, so it is wrong: asked for again, and the resume after it, with the file in.
                 assert isinstance(app.screen, TextPrompt) and app.screen.question == "Paste your OpenAI key"
                 await pilot.press("escape")
                 return
@@ -3154,6 +3365,7 @@ def test_a_403_keeps_the_key_and_a_401_forgets_it(home: Path, resume: Path, monk
     async def run(error: Exception) -> None:
         app = AIHawk(home, resume)
         app.session._client = ResumeRefused(error)  # type: ignore[assignment]
+        app.session.key_accepted = accepting(False)  # type: ignore[method-assign]
         async with app.run_test(size=(80, 24)) as pilot:
             await settle(pilot, app)
             await pilot.pause(0.2)
@@ -3163,6 +3375,71 @@ def test_a_403_keeps_the_key_and_a_401_forgets_it(home: Path, resume: Path, monk
     assert (home / "key").read_text(encoding="utf-8") == "sk-test-mine"
     asyncio.run(run(status_error(AuthenticationError, 401)))
     assert not (home / "key").exists()
+
+
+ACCOUNT_401 = refusal(401, "Provider not configured for this account", "provider_not_configured", AuthenticationError)
+
+
+def test_a_401_at_the_resume_with_a_key_the_list_accepts_keeps_the_key_and_remembers_the_resume(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    (home / "key").write_text("sk-test-mine", encoding="utf-8")
+
+    async def run() -> None:
+        app = AIHawk(home, resume)
+        app.session._client = ResumeRefused(ACCOUNT_401)  # type: ignore[assignment]
+        app.session.key_accepted = accepting(True)  # type: ignore[method-assign]
+        async with app.run_test(size=(80, 24)) as pilot:
+            await settle(pilot, app)
+            await pilot.pause(0.2)
+            # The key is not asked for again: the account is what the line says to look at, and the file is remembered.
+            assert not isinstance(app.screen, TextPrompt)
+            assert last_line(app) == (
+                "OpenAI accepted your key but refused the call: Provider not configured for this account. "
+                "Check your account at platform.openai.com, then press r: your resume is remembered."
+            )
+            assert "request id" not in log_text(app) and "sk-test-mine" not in log_text(app)
+            assert app.remembered == resume
+            await pilot.press("r")
+            await wait_for_screen(pilot, TextPrompt)
+            assert app.screen.question != "Paste your OpenAI key" and app.screen.query_one(Input).value == str(resume)
+            await pilot.press("escape")
+
+    asyncio.run(run())
+    assert (home / "key").read_text(encoding="utf-8") == "sk-test-mine"
+
+
+class ScoringRefused(ScriptedModelForApp):
+    """The resume is read, and the scoring that follows is refused with a 401."""
+
+    async def post(self, path: str, *, body: dict[str, Any], cast_to: type) -> dict[str, Any]:
+        raise ACCOUNT_401
+
+
+def test_a_401_on_another_call_with_a_key_the_list_accepts_keeps_the_key_and_says_the_account(home: Path, resume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    (home / "key").write_text("sk-test-mine", encoding="utf-8")
+
+    async def run() -> None:
+        app = AIHawk(home, resume)
+        app.session._client = ScoringRefused()  # type: ignore[assignment]
+        app.session.key_accepted = accepting(True)  # type: ignore[method-assign]
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot, app)
+            await pilot.pause(0.2)
+            assert not isinstance(app.screen, TextPrompt)
+            assert last_line(app).startswith("OpenAI accepted your key but refused the call: Provider not configured")
+            assert "forgot" not in log_text(app)
+
+    asyncio.run(run())
+    assert (home / "key").read_text(encoding="utf-8") == "sk-test-mine"
+
+
+def test_a_401_told_for_the_account_is_in_plain_words_without_the_request_id_or_a_key() -> None:
+    error = refusal(401, "Provider not configured for sk-test-abcdef123456", "provider_not_configured", AuthenticationError)
+    text = explain(error, "press r.")
+    assert text == "OpenAI accepted your key but refused the call: Provider not configured for sk-…. Check your account at platform.openai.com, then press r."
+    assert "401" not in text and "request id" not in text and "abcdef" not in text
+    assert known(error)
 
 
 @pytest.mark.parametrize(("error", "name", "words"), REFUSALS[2:])

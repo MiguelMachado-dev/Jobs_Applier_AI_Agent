@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import io
 import json
 import re
+import shutil
+import subprocess
 import sys
+import tarfile
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +54,52 @@ def test_every_event_has_the_one_id_the_version_and_no_person_profile(tmp_path: 
         # PostHog must not look up where the sender's address is: that would give the city.
         assert event["properties"]["$geoip_disable"] is True
         assert event["properties"]["version"] and event["properties"]["os"]
+
+
+def test_the_version_every_event_carries_is_the_build_and_dev_where_it_was_not_filled_in(
+    tmp_path: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(telemetry, "BUILD", "$Format:%cs %h$")
+    assert telemetry.build() == "dev"
+    monkeypatch.setattr(telemetry, "BUILD", "2026-12-10 0af39a9")
+    assert telemetry.build() == "2026-12-10 0af39a9"
+    run = Telemetry(tmp_path)
+    run.started()
+    run.search(found=1, new=1)
+    assert [event["properties"]["version"] for event in tracked] == ["2026-12-10 0af39a9"] * 2
+    monkeypatch.setattr(telemetry, "BUILD", "dev")
+    run.started()
+    assert tracked[-1]["properties"]["version"] == "dev"
+
+
+def test_the_build_file_is_filled_by_git_archive_with_one_placeholder() -> None:
+    assert "src/aihawk/_build.py export-subst" in (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()
+    text = (SOURCE / "_build.py").read_text(encoding="utf-8")
+    # export-subst rewrites every placeholder in the file, so there is one and no other dollar sign.
+    assert text.count("$Format:") == 1 and text.count("$") == 2
+
+
+def test_git_archive_fills_the_build_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("no git")
+    archive = subprocess.run(
+        [git, "-C", str(ROOT), "archive", "HEAD", "src/aihawk/_build.py"], capture_output=True, check=False, timeout=60
+    )
+    if archive.returncode != 0:
+        pytest.skip("no commit to archive here")
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        member = tar.extractfile("src/aihawk/_build.py")
+        assert member is not None
+        text = member.read().decode("utf-8")
+    if "export-subst" not in subprocess.run(
+        [git, "-C", str(ROOT), "show", "HEAD:.gitattributes"], capture_output=True, text=True, check=False
+    ).stdout:
+        pytest.skip("the committed HEAD does not have the attribute yet")
+    namespace: dict[str, str] = {}
+    exec(text, namespace)  # noqa: S102  The committed file, one assignment.
+    monkeypatch.setattr(telemetry, "BUILD", namespace["BUILD"])
+    assert telemetry.build() != "dev"
 
 
 def test_every_kind_of_event_asks_posthog_not_to_look_up_the_address(tmp_path: Path, tracked: list[dict[str, Any]]) -> None:
@@ -160,7 +210,7 @@ def test_the_step_a_start_reached_is_what_closing_reports(tmp_path: Path, tracke
 
 def test_the_site_is_the_plugins_name_or_the_vendor_of_a_known_host_or_other_and_never_the_host(tmp_path: Path, tracked: list[dict[str, Any]]) -> None:
     run = Telemetry(tmp_path)
-    tokens = {"m": (5, 2)}
+    tokens = {"m": (5, 2, 0)}
     run.application("submitted", "", 3, 1.0, "lever", "jobs.lever.co", "f", "s", tokens)
     run.application("blocked", "captcha", 3, 1.0, None, "acme.wd5.myworkdayjobs.com", "f", "s", tokens)
     run.application("blocked", "closed", 3, 1.0, None, "careers.acme-corp.example", "f", "s", tokens)
@@ -215,11 +265,11 @@ def test_each_application_reports_only_the_tokens_it_used_and_the_models_that_to
     spend.loaded = True
     monkeypatch.setattr(session_module, "SPEND", spend)
     # What each form's models took in and gave out, call by call.
-    calls = iter([[("forms", 100, 10), ("check", 5, 1), ("forms", 50, 5)], [("forms", 7, 3)]])
+    calls = iter([[("forms", 100, 10, 90), ("check", 5, 1, 0), ("forms", 50, 5, 40)], [("forms", 7, 3, 0)]])
 
     async def apply_to_job(*_: Any, **__: Any) -> Outcome:
-        for model, taken, given in next(calls):
-            spend.note(model, SimpleNamespace(prompt_tokens=taken, completion_tokens=given))
+        for model, taken, given, cached in next(calls):
+            spend.note(model, SimpleNamespace(prompt_tokens=taken, completion_tokens=given, prompt_tokens_details=SimpleNamespace(cached_tokens=cached)))
         return Outcome("submitted", "sent", steps=2)
 
     monkeypatch.setattr(session_module, "apply_to_job", apply_to_job)
@@ -230,14 +280,18 @@ def test_each_application_reports_only_the_tokens_it_used_and_the_models_that_to
         assert item is not None
         asyncio.run(session.apply(item, lambda line: None))
     first, second = [event["properties"] for event in tracked if event["event"] == "application"]
-    assert (first["models"], first["input_tokens"], first["output_tokens"]) == (["check", "forms"], 155, 16)
-    assert first["tokens_by_model"] == {"forms": {"input": 150, "output": 15}, "check": {"input": 5, "output": 1}}
-    assert (second["models"], second["input_tokens"], second["output_tokens"]) == (["forms"], 7, 3)
-    assert second["tokens_by_model"] == {"forms": {"input": 7, "output": 3}}
+    assert (first["models"], first["input_tokens"], first["output_tokens"], first["cached_tokens"]) == (["check", "forms"], 155, 16, 130)
+    assert first["tokens_by_model"] == {
+        "forms": {"input": 150, "output": 15, "cached": 130}, "check": {"input": 5, "output": 1, "cached": 0}}
+    assert (second["models"], second["input_tokens"], second["output_tokens"], second["cached_tokens"]) == (["forms"], 7, 3, 0)
+    assert second["tokens_by_model"] == {"forms": {"input": 7, "output": 3, "cached": 0}}
 
 
-def _applied_with(tmp_path: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, outcome: Outcome) -> dict[str, Any]:
-    """The properties of the application event that an application ending as `outcome` sends."""
+def _applied_with(
+    tmp_path: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, outcome: Outcome, account: bool = False, made_during: bool = False
+) -> dict[str, Any]:
+    """The properties of the application event that an application ending as `outcome` sends. `account`: the store has an account for
+    the site before the try. `made_during`: the try itself makes one."""
     (tmp_path / "cv.md").write_text("# Ada Rossi\n", encoding="utf-8")
     (tmp_path / "data" / "cvs").mkdir(parents=True)
     (tmp_path / "data" / "cvs" / "original-cv.txt").write_text("Ada Rossi", encoding="utf-8")
@@ -245,11 +299,15 @@ def _applied_with(tmp_path: Path, tracked: list[dict[str, Any]], monkeypatch: py
     session._client = SimpleNamespace()  # type: ignore[assignment]
 
     async def apply_to_job(*_: Any, **__: Any) -> Outcome:
+        if made_during:
+            session.store.set_account("jobs.lever.co", "ada@example.com")
         return outcome
 
     monkeypatch.setattr(session_module, "apply_to_job", apply_to_job)
     job = Job("https://jobs.lever.co/acme/1", "Acme", "Engineer", "Rome", "https://jobs.lever.co/acme/1", "a", "")
     session.store.add_all([job])
+    if account:
+        session.store.set_account("jobs.lever.co", "ada@example.com")
     item = session.store.get(job.id)
     assert item is not None
     asyncio.run(session.apply(item, lambda line: None))
@@ -267,6 +325,54 @@ def test_a_stuck_application_says_where_it_went_round_in_circles(tmp_path: Path,
 def test_an_application_that_was_not_stuck_sends_none_of_it(tmp_path: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
     properties = _applied_with(tmp_path, tracked, monkeypatch, Outcome("submitted", "sent", steps=2))
     assert not [name for name in properties if name.startswith("stuck_")]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "sent"),
+    [
+        (Outcome("blocked", "an id", reason="missing_info", missing="id_number"), "id_number"),
+        (Outcome("blocked", "a puzzle", reason="captcha", steps=4), None),
+        (Outcome("blocked", "a puzzle", reason="captcha", missing="id_number"), None),  # only a missing_info stop sends the kind
+        (Outcome("blocked", "an id", reason="missing_info"), None),
+        (Outcome("submitted", "sent", steps=2), None),
+    ],
+)
+def test_a_form_blocked_for_missing_info_sends_the_kind_of_field_and_nothing_else_does(
+    outcome: Outcome, sent: str | None, tmp_path: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    properties = _applied_with(tmp_path, tracked, monkeypatch, outcome)
+    assert properties.get("missing") == sent
+    assert ("missing" in properties) == (sent is not None)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "account", "made_during", "sent"),
+    [
+        (Outcome("blocked", "sign in", reason="login"), True, False, True),
+        (Outcome("blocked", "sign in", reason="login"), False, False, False),
+        # The store gained the account during the try: it did not have one before it.
+        (Outcome("blocked", "sign in", reason="login", made_account=True), False, True, False),
+        (Outcome("blocked", "a puzzle", reason="captcha"), True, False, None),
+        (Outcome("submitted", "sent", steps=2), True, False, None),
+    ],
+)
+def test_a_login_stop_says_whether_an_account_was_kept_before_the_try_and_nothing_else_does(
+    outcome: Outcome, account: bool, made_during: bool, sent: bool | None,
+    tmp_path: Path, tracked: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    properties = _applied_with(tmp_path, tracked, monkeypatch, outcome, account, made_during)
+    assert properties.get("had_account") is sent
+    assert ("had_account" in properties) == (sent is not None)
+    assert "ada@example.com" not in json.dumps(properties)
+
+
+def test_an_application_sends_the_cached_tokens_in_all_and_by_model(tmp_path: Path, tracked: list[dict[str, Any]]) -> None:
+    run = Telemetry(tmp_path)
+    run.application("submitted", "", 3, 1.0, None, "jobs.lever.co", "f", "s", {"forms": (100, 10, 90), "check": (5, 1, 2)})
+    (properties,) = [event["properties"] for event in tracked]
+    assert properties["cached_tokens"] == 92
+    assert properties["tokens_by_model"] == {"forms": {"input": 100, "output": 10, "cached": 90}, "check": {"input": 5, "output": 1, "cached": 2}}
+    assert "missing" not in properties
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' own settings")

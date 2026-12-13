@@ -265,10 +265,11 @@ class AIHawk(App[None]):
         is one line, not a list. With `replace`, it ends such a state: it takes its place and stays."""
         self.query_one(Said).say(line, again, replace)
 
-    def failed(self, error: Exception, then: str = "", step: str = "press → to go on.") -> None:
+    async def failed(self, error: Exception, then: str = "", step: str = "press → to go on.") -> None:
         """Says what went wrong, in plain words, and `then`, the next step; for an account that must be mended first, `step` is
-        what to press after. A key the AI service refused is forgotten when it came from the file, and asked for again."""
-        if not refused(error):
+        what to press after. A key that the AI service refused, and its model list too, is forgotten when it came from the file,
+        and asked for again; a key the list accepts is kept: the account is told."""
+        if not await self.session.wrong_key(error):
             self.say(f"{errors.explained(error, step)}{then}")
             return
         line = self.session.refuse_key()
@@ -358,8 +359,9 @@ class AIHawk(App[None]):
                 return
             if (self.resume or session.needs_resume()) and not await self.read_resume():
                 return
-            # The mail is asked about once each time AIHawk opens, until a mailbox is connected, and not later: asked only after a
-            # batch, it came when no one was there. One left for later in an earlier run is asked about again.
+            # The mail is asked about once each time AIHawk opens, until a mailbox is connected, so that the first code is read: one
+            # left for later in an earlier run is asked about again. Left for later in this run, a site's code does not ask again
+            # (mail_for_code); with a mailbox connected whose sign-in lapsed, it asks at the first application that stops for it.
             if session.mail()[1] not in MAILBOXES and not self.mail_asked:
                 self.mail_asked = True
                 session.telemetry.step("mail_asked")
@@ -397,10 +399,10 @@ class AIHawk(App[None]):
                 # The same file, read again as r would after the person gave it: the start is made anew.
                 self.resume = self.remembered
                 self.start()
-            elif self.remembered and account_problem(error):
-                self.failed(error, step=RESUME_REMEMBERED)
+            elif self.remembered and (account_problem(error) or refused(error)):
+                await self.failed(error, step=RESUME_REMEMBERED)
             else:
-                self.failed(error, self.resume_next())
+                await self.failed(error, self.resume_next())
         finally:
             self.show_heading()
 
@@ -604,7 +606,7 @@ class AIHawk(App[None]):
         try:
             await self.score()
         except Exception as error:  # noqa: BLE001  Said on the screen, as in start.
-            self.failed(error)
+            await self.failed(error)
 
     def check_empty(self) -> None:
         """Says so when the search is over and found no job: not while the jobs are still coming, or some wait to be read."""
@@ -622,7 +624,7 @@ class AIHawk(App[None]):
         except (LibraryError, DatabaseError) as error:
             self.say(str(error))
         except Exception as error:  # noqa: BLE001  Said on the screen, as in start.
-            self.failed(error)
+            await self.failed(error)
         finally:
             self.progress = None
             if self.is_running:
@@ -832,7 +834,7 @@ class AIHawk(App[None]):
         try:
             await self.score()
         except Exception as error:  # noqa: BLE001  Said on the screen, as in start.
-            self.failed(error)
+            await self.failed(error)
         finally:
             self.show_heading()
 
@@ -862,7 +864,7 @@ class AIHawk(App[None]):
         ]
 
     def own_answers(self) -> dict[str, str]:
-        """The answers that are the person's: AIHawk's own, a password it made and where the mail is, are not for them to read or change."""
+        """The answers that are the person's: AIHawk's own, a password it made, are not for them to read or change."""
         return {name: value for name, value in self.session.store.answers().items() if name not in OWN_ANSWERS}
 
     def answer_rows(self) -> list[tuple[str, str, str]]:
@@ -916,7 +918,8 @@ class AIHawk(App[None]):
 
     async def set_up_mail(self, question: str = MAIL_QUESTION) -> bool:
         """The mailbox the job sites write to: its address, then the browser open on it for the person to sign in once, and the
-        inbox checked. Esc at any point leaves it for later. Whether the inbox was reached."""
+        inbox checked. The mailbox counts as connected only when the inbox was reached: any other ending, Esc included, leaves it
+        for later, with the address kept. Whether the inbox was reached."""
         session = self.session
         email, provider = session.mail()
         answer = await self.push_screen_wait(TextPrompt(question, value=email, placeholder="you@gmail.com", hint=MAIL_HINT))
@@ -938,7 +941,8 @@ class AIHawk(App[None]):
                 session.set_mail(email, "later")
                 self.say(MAIL_UNREADABLE)
                 return False
-        session.set_mail(email, provider)
+        # The address is kept now; the mailbox is saved as connected only once the inbox is reached.
+        session.set_mail(email, "later")
         name = MAIL_NAMES[provider]
         if not self.browser_ready():
             # The mailbox opens in the same browser: said, and the sign-in is left for when it can open.
@@ -962,6 +966,7 @@ class AIHawk(App[None]):
                 self.say(MAIL_LATER)
                 return False
             if reached:
+                session.set_mail(email, provider)
                 self.say(f"Signed in to {name}.")
                 return True
             if not await self.push_screen_wait(Confirm(f"{name} still shows its sign-in page.", "Enter opens it again · Esc later")):
@@ -1077,13 +1082,9 @@ class AIHawk(App[None]):
         results = await self.send(ready)
         self.selected -= {item.job.id for item in chosen}
         self.refresh_jobs()
-        # How each ended, the last try of each: a job sent again after the mail was signed in counts once.
-        ended = {item.job.id: outcome for item, outcome in results}
-        unread = [item for item, outcome in results if outcome.needs_mail]
-        if unread:
-            ended.update({item.job.id: outcome for item, outcome in await self.mail_then_retry(unread)})
-        if ended:
-            self.say(self.summary(list(ended.values())))
+        # One outcome per job, the last: a job sent again after the mail was signed in counts once.
+        if results:
+            self.say(self.summary([outcome for _, outcome in results]))
         # The applications used some of what lay ahead: fill it again, as a cursor move would.
         self.keep_ahead()
 
@@ -1120,27 +1121,25 @@ class AIHawk(App[None]):
     async def send(self, items: list[Stored]) -> list[tuple[Stored, Outcome]]:
         """The applications, each with what came of it; a failure is said on the screen, and the batch stops where it failed."""
         try:
-            return await self.session.send(items, self.say, self.started, self.ended, self.waiting_note)
+            return await self.session.send(items, self.say, self.started, self.ended, self.waiting_note, self.mail_for_code)
         except Exception as error:  # noqa: BLE001  Said on the screen, as in start.
-            self.failed(error)
+            await self.failed(error)
             return []
         finally:
             self.refresh_jobs()
 
-    async def mail_then_retry(self, items: list[Stored]) -> list[tuple[Stored, Outcome]]:
-        """A site sent a code to the mail and the mailbox was not signed in: the question about it now, the sign-in, then those
-        applications again. This is the first place the mail is asked about, since only a code needs it. One left for later is not
-        asked again until AIHawk is opened again: the next ones say it and go on."""
-        self.say("A site sent you a code by email, and AIHawk cannot read your mailbox yet.")
+    async def mail_for_code(self) -> bool:
+        """A site sent a code to the mail and the mailbox is not connected: asked at the first application that stops for it, and
+        whether it is ready now, so that application is sent again. One left for later is not asked again until AIHawk is opened
+        again: the next ones go on, each with its own line saying why."""
         if self.mail_left:
-            self.say(MAIL_LATER)
-            return []
+            return False
         telemetry = self.session.telemetry
         telemetry.step("mail_asked")
         ready = await self.set_up_mail(MAIL_CODE_QUESTION)
         telemetry.step("mail_ready" if ready else "mail_later")
         self.mail_left = not ready
-        return await self.send(items) if ready else []
+        return ready
 
     def can_send(self, item: Stored) -> bool:
         """Whether the job goes in the batch: all of them, but one already sent."""
